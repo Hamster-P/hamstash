@@ -44,5 +44,5 @@ reqwest013 = { package = "reqwest", version = "0.13.4", features = ["socks"], de
 # 监视外置PotPlayer窗口标题用(见lib.rs::run_potplayer_title_watcher)。
 # tauri本身已经间接依赖了同一个版本,声明成直接依赖不会增加实际编译量。
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Power"] }
 

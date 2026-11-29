@@ -149,21 +149,19 @@ class LocalMedia(Base):
     last_scanned_at = Column(DateTime(timezone=True), onupdate=func.now(), server_default=func.now())
     latest_activity_at = Column(DateTime, nullable=True)  # 文件夹自身+各Season子目录mtime的最大值,供列表页"最新更新"排序用
     # 媒体库卡片"未看集数"角标用:这个文件夹实际扫到的视频文件总数。None=还没扫过。
-    # 不在/library/animes请求路径里现扫——由/library/scan顺手补NULL行、以及详情页/删除/
-    # 调整归属/自动整理入库几个"本来就精确知道数字该怎么变"的时机顺手维护,见library.py。
+    # 列表只读缓存；显式扫描建立清单，归档/删除/观看按清单更新。
     episode_file_count = Column(Integer, nullable=True)
     # "未看集数"角标的已看分子:上面那个正片桶集合里,已看的文件数。跟 episode_file_count
-    # 同一次扫描(_count_episode_files)算出、成对维护/成对失效——不能再用"不分桶的全局
+    # 按同一清单成对维护——不能用“不分桶的全局
     # PlaybackRecord 计数"当分子,不然看过总集篇/SP(落在 Other/Specials/Others)会把
     # 分子抬过分母,角标被 max(...,0) 压成 0 直接消失。None=还没扫过。
     watched_episode_count = Column(Integer, nullable=True)
     episode_count_updated_at = Column(DateTime(timezone=True), nullable=True)
     # 上次扫出episode_file_count时的目录签名(_folder_structure_signature序列化后的字符串)。
-    # /library/scan每次都会用一次廉价scandir重新算当前签名,跟这列不一致就说明目录内容
-    # 变过(哪怕不是通过delete/regroup/整理入库这几个精确算术路径,比如手动拖文件进去),
-    # 需要重新真扫一遍——不然episode_file_count会一直卡在旧数字,只有"从未扫过(NULL)"
-    # 才会被刷新是不够的。
+    # 用于扫描期间稳定性校验；显式对账总会核对完整清单，不能仅凭浅层签名跳过。
     episode_count_signature = Column(String, nullable=True)
+    # 持久化视频路径与正片归类，正常归档/删除按清单增量维护，显式对账才遍历目录。
+    episode_file_inventory = Column(Text, nullable=True)
     folder_size_bytes = Column(Integer, nullable=True)
     folder_size_cache = Column(Text, nullable=True)
 

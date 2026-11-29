@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { BangumiSubject } from "../components/BangumiResultsList";
 import { proxiedImageUrl } from "../utils/proxiedImage";
 import { API_BASE } from "../api";
+import { LIBRARY_UPDATED, LIBRARY_SCAN_STATE, libraryScanState, requestLibraryScan } from "../librarySync";
 import CoverPickerDialog from "./library/CoverPickerDialog";
 import LibraryDetailView from "./library/LibraryDetailView";
 import { loadAnimeMeta } from "./library/meta";
@@ -49,10 +50,12 @@ export default function LibraryPage({ onSelectAnime, onManualMatch }: LibraryPag
   const gridScrollRef = useRef<HTMLDivElement>(null);
   // 从补番回来时，分集区要滚回原来的位置。只在这次挂载用一次。
   const detailBodyScroll = useRef(restored && restored.mode !== "self" ? restored.relatedScrollTop : 0);
-  const watchedInDetailRef = useRef(false);
   const detailRef = useRef<AnimeDetail | null>(null);
   const metaTicket = useRef(0);
   const coverRetryRef = useRef(0);
+  const animeRequestTicket = useRef(0);
+  const listRequest = useRef<AbortController | null>(null);
+  const [scanState, setScanState] = useState(libraryScanState);
   detailRef.current = detail;
 
   const displayedAnimes = useMemo(() => sortAnimes(animes, sort), [animes, sort]);
@@ -66,17 +69,42 @@ export default function LibraryPage({ onSelectAnime, onManualMatch }: LibraryPag
   }, []);
 
   const fetchAnimes = (silent = false) => {
+    const ticket = ++animeRequestTicket.current;
+    listRequest.current?.abort();
+    const controller = new AbortController();
+    listRequest.current = controller;
     if (!silent) setLoading(true);
-    fetch(`${API_BASE}/library/animes`)
-      .then((res) => res.json())
+    fetch(`${API_BASE}/library/animes`, { signal: controller.signal })
+      .then((res) => {
+        if (!res.ok) throw new Error(`媒体库加载失败：HTTP ${res.status}`);
+        return res.json();
+      })
       .then((data) => {
+        if (controller.signal.aborted || ticket !== animeRequestTicket.current) return;
         setAnimes(Array.isArray(data) ? data : []);
-        if (!silent) setLoading(false);
+        setLoading(false);
       })
       .catch(() => {
-        if (!silent) setLoading(false);
+        if (ticket === animeRequestTicket.current) setLoading(false);
       });
   };
+
+  useEffect(() => () => {
+    ++animeRequestTicket.current;
+    listRequest.current?.abort();
+  }, []);
+
+  useEffect(() => {
+    const refresh = () => fetchAnimes(true);
+    const scanChanged = () => setScanState(libraryScanState());
+    window.addEventListener(LIBRARY_UPDATED, refresh);
+    window.addEventListener(LIBRARY_SCAN_STATE, scanChanged);
+    return () => {
+      window.removeEventListener(LIBRARY_UPDATED, refresh);
+      window.removeEventListener(LIBRARY_SCAN_STATE, scanChanged);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const reloadMeta = (bgmId: number) => {
     const ticket = ++metaTicket.current;
@@ -88,13 +116,6 @@ export default function LibraryPage({ onSelectAnime, onManualMatch }: LibraryPag
 
   useEffect(() => {
     fetchAnimes();
-    fetch(`${API_BASE}/library/scan`)
-      .then(() => {
-        fetchAnimes(true);
-        // 扫盘里的未看集数补课是后台任务，这一次列表多半还是旧数字。3 秒后再补拉一次。
-        setTimeout(() => fetchAnimes(true), 3000);
-      })
-      .catch(() => {});
 
     if (restored) {
       if (restored.anime.bgm_id) reloadMeta(restored.anime.bgm_id);
@@ -141,7 +162,6 @@ export default function LibraryPage({ onSelectAnime, onManualMatch }: LibraryPag
   }, [selectedAnime]);
 
   const applyWatchedLocally = (folderName: string, filename: string) => {
-    watchedInDetailRef.current = true;
     const nowStr = new Date().toLocaleString("zh-CN", { hour12: false }).replace(/\//g, "-");
     const current = detailRef.current;
     // 用 ref 读当前详情。播放器连播的监听器不会跟着详情重新订阅，闭包里的 detail 是旧的。
@@ -213,7 +233,6 @@ export default function LibraryPage({ onSelectAnime, onManualMatch }: LibraryPag
 
   const openDetail = (anime: LibraryAnime) => {
     gridScrollTop.current = gridScrollRef.current?.scrollTop ?? 0;
-    watchedInDetailRef.current = false;
     setRelatedSeed({ show: false, items: [] });
     setSelectedAnime(anime);
     setDetailLoading(true);
@@ -233,10 +252,8 @@ export default function LibraryPage({ onSelectAnime, onManualMatch }: LibraryPag
     setSelectedAnime(null);
     setDetail(null);
     setAnimeMeta(null);
-    if (watchedInDetailRef.current || animes.some((anime) => anime.bgm_id != null && !anime.cover_url)) {
-      fetchAnimes(true);
-    }
-    watchedInDetailRef.current = false;
+    // 详情接口会校准未看计数，即使没有播放，返回时也要同步卡片上的旧缓存。
+    fetchAnimes(true);
   };
 
   const deleteAnime = async (folderName: string) => {
@@ -350,17 +367,14 @@ export default function LibraryPage({ onSelectAnime, onManualMatch }: LibraryPag
                 </div>
                 {matchMode && (
                   <button
-                    onClick={() => {
-                      setLoading(true);
-                      fetch(`${API_BASE}/library/scan`)
-                        .then(() => fetchAnimes())
-                        .catch(() => setLoading(false));
-                    }}
+                    onClick={() => { void requestLibraryScan(true); }}
+                    disabled={scanState.running && !scanState.message}
                     className={btnGhost}
                   >
-                    <RefreshCcw size={14} /> 刷新 & 扫盘
+                    <RefreshCcw size={14} className={scanState.running ? "animate-spin" : ""} /> {scanState.running ? "对账中…" : "刷新 & 扫盘"}
                   </button>
                 )}
+                {scanState.message && <span role="status" className="max-w-72 text-xs text-muted">{scanState.message}</span>}
                 <button
                   onClick={() => {
                     setMatchMode((value) => !value);

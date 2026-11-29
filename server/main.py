@@ -1,3 +1,7 @@
+from services.runtime_logging import configure_stdio
+
+configure_stdio()
+
 import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI

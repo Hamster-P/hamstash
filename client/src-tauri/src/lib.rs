@@ -742,6 +742,8 @@ pub fn run() {
         .manage(CloseToTray(AtomicBool::new(true)))
         .setup(|app| {
             setup_tray(app)?;
+            #[cfg(windows)]
+            setup_power_notifications(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -772,4 +774,48 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(windows)]
+struct PowerNotifications {
+    handle: usize,
+    parameters: usize,
+    context: usize,
+}
+
+#[cfg(windows)]
+impl Drop for PowerNotifications {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Power::PowerUnregisterSuspendResumeNotification(self.handle as isize);
+            drop(Box::from_raw(self.parameters as *mut windows_sys::Win32::System::Power::DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS));
+            drop(Box::from_raw(self.context as *mut AppHandle));
+        }
+    }
+}
+
+#[cfg(windows)]
+fn setup_power_notifications(app: &AppHandle) {
+    use windows_sys::Win32::System::Power::{PowerRegisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC};
+
+    unsafe extern "system" fn resumed(context: *const core::ffi::c_void, event: u32, _setting: *const core::ffi::c_void) -> u32 {
+        if event == PBT_APMRESUMEAUTOMATIC && !context.is_null() {
+            let app = unsafe { &*(context as *const AppHandle) };
+            let _ = app.emit("system-resumed", ());
+        }
+        0
+    }
+    let context = Box::into_raw(Box::new(app.clone()));
+    let parameters = Box::into_raw(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+        Callback: Some(resumed), Context: context.cast(),
+    }));
+    let mut handle = std::ptr::null_mut();
+    let status = unsafe { PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, parameters.cast(), &mut handle) };
+    if status == 0 {
+        app.manage(PowerNotifications { handle: handle as usize, parameters: parameters as usize, context: context as usize });
+    } else {
+        unsafe { drop(Box::from_raw(parameters)); drop(Box::from_raw(context)); }
+        eprintln!("Power notification registration failed: {status}");
+    }
 }

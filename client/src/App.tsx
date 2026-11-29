@@ -15,6 +15,8 @@ import QbittorrentSetupPage from "./pages/QbittorrentSetupPage";
 import { ThemeProvider } from "./theme/ThemeContext";
 import "./index.css";
 import { API_BASE } from "./api";
+import { listen } from "@tauri-apps/api/event";
+import { notifyLibraryUpdated, requestLibraryScan } from "./librarySync";
 
 interface DownloadPrefill {
   keyword: string;
@@ -55,6 +57,7 @@ function AppContent() {
   } | null>(null);
 
   const settingsRef = useRef<SettingsPageHandle>(null);
+  const libraryRevision = useRef<string | null>(null);
   // 真正带滚动条的元素是这个 <main>;影视库列表/详情共用它,LibraryPage 内部
   const mainScrollRef = useRef<HTMLElement>(null);
   // 从设置页切走时如果有未保存的修改,先暂存目标tab,弹确认框问用户
@@ -105,6 +108,19 @@ function AppContent() {
   }, []);
 
   useEffect(() => {
+    if (qbitSetupCompleted === null) return;
+    void requestLibraryScan();
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    if (isTauri()) {
+      listen("system-resumed", () => { void requestLibraryScan(true); }).then((stop) => {
+        if (cancelled) stop(); else unlisten = stop;
+      });
+    }
+    return () => { cancelled = true; unlisten?.(); };
+  }, [qbitSetupCompleted === null]);
+
+  useEffect(() => {
     // library_root健康提醒:每10秒问一次后端"当前配置的媒体库路径是否可达"。
     // 后端没起来时fetch会失败,直接忽略、等下一轮——不影响上面那个"后端冷启动"
     // 探测,两者互相独立。
@@ -114,8 +130,13 @@ function AppContent() {
       try {
         const res = await fetch(`${API_BASE}/health/library-root`);
         if (!res.ok) return;
-        const data = (await res.json()) as { accessible: boolean; path: string };
-        if (!cancelled) setLibraryRootStatus(data);
+        const data = (await res.json()) as { accessible: boolean; path: string; revision?: string };
+        if (!cancelled) {
+          setLibraryRootStatus(data);
+          // 复用原有健康查询，只比较内存版本号；变化时读取数据库，不触发扫盘。
+          if (data.revision && libraryRevision.current !== null && libraryRevision.current !== data.revision) notifyLibraryUpdated();
+          libraryRevision.current = data.revision ?? null;
+        }
       } catch {
         // 后端还没起来/网络请求失败:保持上一次已知状态,不误报
       }

@@ -8,6 +8,9 @@
 """
 import asyncio
 import os
+import re
+from datetime import datetime
+from pathlib import Path
 
 import bangumi_client
 
@@ -16,6 +19,7 @@ from sqlalchemy.orm import Session
 import config_store
 import qbittorrent_client
 import rename_engine
+from services import library_inventory
 from database import SessionLocal
 from models import AnimeFamilyCache, AnimeFolder, LocalMedia, RenamedFile
 from services.bgm_series_cache import (
@@ -48,6 +52,13 @@ def _same_relative_path(a: str, b: str) -> bool:
     if not a or not b:
         return False
     return a.replace("\\", "/").casefold() == b.replace("\\", "/").casefold()
+
+
+def _downloaded_video_paths(files: list[dict]) -> list[str]:
+    # 合集可能只下载了部分文件，不能等待 priority=0 的视频落地。
+    return [item["name"] for item in files
+            if item["name"].rsplit(".", 1)[-1].lower() in rename_engine.VIDEO_EXTS
+            and item.get("priority", 1) > 0 and item.get("progress", 1) >= 1]
 
 
 async def organize_loop() -> None:
@@ -113,24 +124,59 @@ async def _organize_completed_torrents() -> None:
         db.close()
 
 
-def _refresh_episode_count(db: Session, folder_name: str) -> None:
-    """新文件整理进这个文件夹了,当场重算"未看集数"角标的两列——不再只是置 NULL 等
-    /library/scan 后台补课或用户进详情页,那样 RSS 追更下了新一集角标半天不更新。
-
-    重算要走一次媒体库目录的 scandir+walk(可能是网络共享),organize 本就是后台常驻
-    循环、这步在打标签结束之前,可接受;真失败(网络共享断开等)兜底置空,交给下次补课。
-    从外面精确 ±1 算不了——版本冲突/替换/跳过语义混在一起,直接重算最稳。"""
+def _refresh_episode_count(db: Session, folder_name: str, torrent_hash: str,
+                           video_paths: list[str] | None = None) -> bool:
+    """Commit inventory delta after files land; retries never double count."""
     try:
-        from routers.library import recompute_episode_counts  # 延迟 import,避免加载期循环
-        recompute_episode_counts(db, folder_name)
-    except Exception as e:
-        print(f"[ORGANIZE] 重算未看集数角标失败,置空交给下次补课: {folder_name}: {e}")
+        from routers.library import get_library_root, recompute_episode_counts, _rel_path_is_real_episode
+        root = get_library_root(db)
+        rows = db.query(RenamedFile).filter_by(torrent_hash=torrent_hash, status="done").all()
+        renamed = {row.original_path.replace("\\", "/"): row.target_relative_path.replace("\\", "/")
+                   for row in rows if row.target_relative_path}
+        targets = set(renamed.values())
+        for original in video_paths or []:
+            original = original.replace("\\", "/")
+            targets.add(renamed.get(original, folder_name + "/" + original))
+        targets = {path for path in targets if path.startswith(folder_name + "/")
+                   and path.rsplit(".", 1)[-1].lower() in rename_engine.VIDEO_EXTS}
+        # qB rename/move is asynchronous: verify actual target files before counting.
+        if not targets:
+            return True
+        if any(not (root / path).is_file() for path in targets):
+            return False
+        media = db.query(LocalMedia).filter_by(folder_name=folder_name).first()
+        if media is None:
+            match = re.search(r"\[bgm-(\d+)\]", folder_name)
+            media = LocalMedia(folder_name=folder_name, bgm_id=int(match.group(1)) if match else None)
+            db.add(media)
+            db.flush()
+        files = library_inventory.load(media)
+        if files is None:
+            # Initialize only this folder when it has no persisted inventory yet.
+            recompute_episode_counts(db, folder_name)
+        # 先取得数据库写锁再读取清单，避免归档覆盖对账刚发现的手动新增文件。
+        db.query(LocalMedia).filter_by(id=media.id).update(
+            {LocalMedia.episode_count_updated_at: datetime.now()}, synchronize_session=False)
+        db.refresh(media)
+        files = library_inventory.load(media)
+        if files is None:
+            return False
+        for original, target in renamed.items():
+            old = folder_name + "/" + original
+            if old != target:
+                files.pop(old, None)
+        for target in targets:
+            files[target] = _rel_path_is_real_episode(db, media, target)
+        library_inventory.store(db, media, files)
+        from services.folder_size import refresh_folder_size
+        refresh_folder_size(media, root)
+        db.commit()
+        library_inventory.changed()
+        return True
+    except Exception as exc:
         db.rollback()
-        media = db.query(LocalMedia).filter(LocalMedia.folder_name == folder_name).first()
-        if media and (media.episode_file_count is not None or media.watched_episode_count is not None):
-            media.episode_file_count = None
-            media.watched_episode_count = None
-            db.commit()
+        print(f"[ORGANIZE] inventory commit deferred hash={torrent_hash}: {exc}")
+        return False
 
 
 def _anime_target_root(library_root: str, folder: AnimeFolder) -> str:
@@ -670,7 +716,7 @@ async def _wait_for_location_change(
         torrents = await qbittorrent_client.get_torrents_by_hashes([torrent_hash])
         if torrents:
             last_seen = torrents[0].get("save_path", "")
-            if _norm_path(last_seen) == target:
+            if _norm_path(last_seen) == target and torrents[0].get("state") not in {"moving", "error", "missingFiles"}:
                 return True
         if waited >= timeout:
             print(
@@ -710,6 +756,8 @@ async def _finish_torrent(torrent_hash: str, staging_folder_path: str) -> None:
 
 async def _organize_single_torrent(db: Session, torrent: dict) -> None:
     torrent_hash = torrent["hash"]
+    if torrent.get("state") in {"moving", "error", "missingFiles"}:
+        return  # 已完成下载不等于异步搬移完成；保留未整理标签等待下一轮。
 
     context = await _resolve_organize_context(db, torrent)
     if context is None:
@@ -729,7 +777,10 @@ async def _organize_single_torrent(db: Session, torrent: dict) -> None:
         if not await _move_to_library(torrent_hash, target_root, context["already_at_target"]):
             print(f"[ORGANIZE] 搬家未确认生效(未改名模式),留到下一轮重试: hash={torrent_hash}")
             return
-        _refresh_episode_count(db, os.path.basename(target_root.replace("\\", "/").rstrip("/")))
+        files = await qbittorrent_client.get_torrent_files(torrent_hash)
+        videos = _downloaded_video_paths(files)
+        if not _refresh_episode_count(db, os.path.basename(target_root.replace("\\", "/").rstrip("/")), torrent_hash, videos):
+            return
         await _finish_torrent(torrent_hash, staging_folder_path)
         return
 
@@ -740,7 +791,7 @@ async def _organize_single_torrent(db: Session, torrent: dict) -> None:
         return
 
     all_paths = [f["name"] for f in files]
-    video_paths = [p for p in all_paths if p.rsplit(".", 1)[-1].lower() in rename_engine.VIDEO_EXTS]
+    video_paths = _downloaded_video_paths(files)
 
     # 改名预览是纯计算 + Bangumi 查询,不依赖种子是否已搬库——特意放在 _move_to_library
     # 之前算好,好让下面的整体版本预检能在"文件还没进媒体库"时就拦下追不上现状的种子。
@@ -780,7 +831,8 @@ async def _organize_single_torrent(db: Session, torrent: dict) -> None:
     await _apply_organize_plan(
         db, torrent_hash, all_paths, plans, library_folder, season_bgm_id, folder.main_bgm_id
     )
-    _refresh_episode_count(db, library_folder)
+    if not _refresh_episode_count(db, library_folder, torrent_hash, video_paths):
+        return
 
     # 不管有没有文件失败,都打标签结束这一轮——失败文件的状态已经记进RenamedFile表,
     # 不会无限重试刷日志;后续要重跑,可以手动清掉这个标签(或者以后加个"重试"按钮)。

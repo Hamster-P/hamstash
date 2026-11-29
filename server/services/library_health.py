@@ -12,13 +12,14 @@ from pathlib import Path
 
 import config_store
 from db_migrate import upgrade_db
+from services.library_inventory import revision
 
 _accessible = True
 _path = ""
 
 
 def get_status() -> dict:
-    return {"accessible": _accessible, "path": _path}
+    return {"accessible": _accessible, "path": _path, "revision": revision()}
 
 
 async def library_root_health_loop() -> None:

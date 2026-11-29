@@ -1272,6 +1272,25 @@ def move_media_file_with_sync(
             synchronize_session=False,
         )
 
+    # 文件移动与观看记录迁移使用同一事务维护清单，无需修复后再遍历整部番剧。
+    from services import library_inventory
+    from routers.library import _rel_path_is_real_episode
+    old_rel = _same_relpath(current_rel)
+    source = db.query(models.LocalMedia).filter_by(folder_name=old_rel.split("/", 1)[0]).first()
+    destination = db.query(models.LocalMedia).filter_by(folder_name=new_parts[0]).first()
+    if source is not None:
+        files = library_inventory.load(source)
+        if files is not None:
+            files.pop(old_rel, None)
+            if destination is source:
+                files[new_rel] = _rel_path_is_real_episode(db, source, new_rel)
+            library_inventory.store(db, source, files)
+    if destination is not None and destination is not source:
+        files = library_inventory.load(destination)
+        if files is not None:
+            files[new_rel] = _rel_path_is_real_episode(db, destination, new_rel)
+            library_inventory.store(db, destination, files)
+
 
 async def apply_rename_fixes(
     db: Session, selected_paths: set[str] | None, only_folders: set[str] | None = None
@@ -1321,6 +1340,9 @@ async def apply_rename_fixes(
     # 只 rmdir 真正空的目录,非空(还留着 CDs/Scans 之类)的原样不动。
     _prune_empty_dirs(library_root, {s["from"] for s in succeeded})
 
+    if succeeded:
+        from services.library_inventory import changed
+        changed()
     return {"succeeded": succeeded, "skipped": skipped, "failed": failed}
 
 

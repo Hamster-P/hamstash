@@ -52,8 +52,7 @@ DEFAULTS = {
     # 详情页元数据(TMDB背景图/LOGO/分级等)后台重试轮询间隔,默认1小时——
     # TMDB/arm-server数据变化不快,不用像下载轮询那样高频;暂不在设置页开放调整。
     "metadata_poll_interval_seconds": "3600",
-    # 媒体库卡片右上角"未看集数"角标开关。关闭时前端不显示角标,后端也不再借
-    # /library/scan顺手补扫集数(见routers/library.py::_backfill_missing_episode_counts)。
+    # 媒体库卡片右上角“未看集数”角标开关。仅控制显示；显式对账仍维护清单。
     "library_unwatched_badge_enabled": "true",
     # 点窗口右上角×时:true=缩到右下角系统托盘继续后台运行 / false=直接退出客户端。
     # 实际拦截在客户端Rust侧(lib.rs的on_window_event),前端启动/保存时把这个值同步过去。

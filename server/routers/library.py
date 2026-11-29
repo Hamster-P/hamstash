@@ -7,7 +7,9 @@ import asyncio
 import shutil
 import threading
 from pathlib import Path
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from typing import Annotated
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -18,7 +20,7 @@ import rename_engine
 import config_store
 from database import SessionLocal, get_db
 from services.common import get_setting, upsert_setting
-from services import bgm_series_cache, anime_meta_resolver
+from services import bgm_series_cache, anime_meta_resolver, library_inventory
 from services.folder_size import refresh_folder_size, refresh_library_sizes
 import tmdb_client
 from bangumi_client import get_subject_detail, normalize_bgm_subject, get_subject_details_batch
@@ -112,17 +114,19 @@ def _rel_path_is_real_episode(db: Session, media: "models.LocalMedia | None", re
 
 # ----------------- 播放记录 API -----------------
 def _bump_watched_episode_count(db: Session, req: "WatchedRequest", delta: int) -> None:
-    """"未看集数"角标的已看分子(LocalMedia.watched_episode_count)增量维护。
-    看 / 取消看是纯 DB 事件、不改磁盘目录签名,backfill 那套"签名变了才重扫"检测不到,
-    所以必须在这里就地 ±1,不然角标要等用户下次进详情页才更新。
-    只有:rel_path 给了 + 是正片桶文件 + 两列都已扫过(非 None) 才动。"""
-    if not req.rel_path:
-        return
+    """按已登记清单更新观看计数，不扫盘；升级后尚无清单时保留旧版增量兼容。"""
     media = (
         db.query(models.LocalMedia)
         .filter(models.LocalMedia.folder_name == req.folder_name)
         .first()
     )
+    if media is not None:
+        files = library_inventory.load(media)
+        if files is not None:
+            library_inventory.store(db, media, files)
+            return
+    if not req.rel_path:
+        return
     if not media or media.watched_episode_count is None or media.episode_file_count is None:
         return
     if not _rel_path_is_real_episode(db, media, req.rel_path):
@@ -155,6 +159,7 @@ def mark_as_watched(req: WatchedRequest, db: Session = Depends(get_db)):
             _bump_watched_episode_count(db, req, +1)
 
     db.commit() #[cite: 15]
+    library_inventory.changed()
     return {"status": "success", "message": "Marked as watched"}
 
 @router.post("/library/unwatch")
@@ -170,6 +175,7 @@ def unmark_watched(req: WatchedRequest, db: Session = Depends(get_db)):
         if was_active:
             _bump_watched_episode_count(db, req, -1)
     db.commit()
+    library_inventory.changed()
     return {"status": "success", "message": "Unmarked"}
 
 def get_library_root(db: Session) -> Path:
@@ -297,9 +303,6 @@ def scan_local_folder_structure(anime_path: Path, library_root: Path,
     **只会少提改名建议,不会改错文件**,跟"Season 00"过去的表现一致。
     """
     structure = {}
-    if not anime_path.exists():
-        return structure
-
     library_root_str = str(library_root)
 
     def to_rel(full_path: str) -> str:
@@ -308,6 +311,10 @@ def scan_local_folder_structure(anime_path: Path, library_root: Path,
     def is_video(name: str) -> bool:
         return os.path.splitext(name)[1].lower() in VIDEO_EXTENSIONS
 
+    def scan_failed(error: OSError) -> None:
+        # os.walk 默认吞掉子目录读取错误，不能把一次 SMB 断连当成“这里没有剧集”。
+        raise error
+
     # 用os.scandir/os.walk代替pathlib的iterdir/rglob:scandir/walk的条目类型直接来自
     # 目录读取结果(DirEntry),不再对每个文件单独.is_file()触发一次stat——番剧目录里
     # 混着的字幕/字体子目录(几十上百文件)/样图不会再被逐个stat,网络共享媒体库下尤其明显。
@@ -315,7 +322,7 @@ def scan_local_folder_structure(anime_path: Path, library_root: Path,
         for entry in it:
             if entry.is_dir():
                 episodes = []
-                for dirpath, _dirnames, filenames in os.walk(entry.path):
+                for dirpath, _dirnames, filenames in os.walk(entry.path, onerror=scan_failed):
                     for fname in filenames:
                         if is_video(fname):
                             full = os.path.join(dirpath, fname)
@@ -352,128 +359,38 @@ def scan_local_folder_structure(anime_path: Path, library_root: Path,
 # "未看集数"角标只应该反映真正的正片(季度剧集/剧场版/OVA),不该被"Other"(rename_engine
 # 固定拿来放PV/预告这类附赠内容的桶)和"Specials/Others"(算不出季号/不认识的杂项兜底桶,
 # 装的多是CM/菜单/花絮)撑大分母——不然角标数字会比用户直觉里的"还剩几集没看"大得多。
-_NON_EPISODE_BUCKETS = {"Other", "Specials/Others"}
+_NON_EPISODE_BUCKETS = library_inventory.NON_EPISODE_BUCKETS
 
 
-def _sum_real_episodes(structure: dict) -> int:
-    """按上面的口径,只数正片桶里的视频文件数。"""
-    return sum(
-        len(episodes) for bucket, episodes in structure.items()
-        if bucket not in _NON_EPISODE_BUCKETS
-    )
-
-
-def _real_episode_filenames(structure: dict) -> set[str]:
-    """正片桶里全部文件名(给"未看集数"角标的已看分子按同一口径过滤用)。"""
-    return {
-        ep["filename"]
-        for bucket, episodes in structure.items()
-        if bucket not in _NON_EPISODE_BUCKETS
-        for ep in episodes
-    }
-
-
-def _count_watched_real_episodes(db: Session, folder_name: str, structure: dict) -> int:
-    """这个文件夹的正片桶里,有多少个文件已经看过(非 stale 的 PlaybackRecord)。
-    角标的已看分子——只认正片桶,跟 _sum_real_episodes 同源,不用"不分桶的全局计数"。"""
-    real_names = _real_episode_filenames(structure)
-    if not real_names:
-        return 0
-    return (
-        db.query(func.count(func.distinct(models.PlaybackRecord.filename)))
-        .filter(
-            models.PlaybackRecord.folder_name == folder_name,
-            models.PlaybackRecord.is_stale.is_(False),
-            models.PlaybackRecord.filename.in_(real_names),
-        )
-        .scalar()
-    ) or 0
-
-
-def _flag_stale_playback_records(db: Session, folder_name: str, structure: dict) -> None:
-    """已播放记录里,文件已经不在磁盘上的(重新下载了别的字幕组版本、旧文件被换掉/手动删了)
-    打上is_stale——这类记录不物理删除(保留"确实看过"的历史),但从此不再计入"未看集数"
-    角标的已看分子,避免把早就不存在的旧文件也算成"占着一个未看名额"或"多算一次已看"。
-    只在调用方已经手头有一份现成structure的地方顺手核对(详情页/badge重扫),不为此单独扫盘。
-
-    双向维护:按 filename 精确比对。
-    - filename 不在结构里 → 置 stale(文件真没了)
-    - filename 又回到结构里 → 清 stale(同名文件就在磁盘上,不该再算"没了")
-      修一类顽固不一致:某次扫描抖动/分桶口径变过,把还在的文件误判成 stale 后,
-      详情页仍按"有记录即已看"划线、用户永远不会再去点它,角标就永久卡着 -1。"""
-    existing_filenames = {
-        ep["filename"] for episodes in structure.values() for ep in episodes
-    }
-    # 查该 folder 全部记录(不再只查非 stale),两个方向都要核对
-    records = (
-        db.query(models.PlaybackRecord)
-        .filter(models.PlaybackRecord.folder_name == folder_name)
-        .all()
-    )
-    changed = False
-    for record in records:
-        present = record.filename in existing_filenames
-        if not present and not record.is_stale:
-            record.is_stale = True
-            changed = True
-        elif present and record.is_stale:
-            record.is_stale = False
-            changed = True
-    if changed:
-        db.commit()
-
-
-def _count_episode_files(
-    db: Session, library_root: Path, media: "models.LocalMedia"
-) -> tuple[int, int, str | None] | None:
-    """跟详情页GET /library/detail完全同一套逻辑(算家族桶→scan_local_folder_structure),
-    数出这个文件夹当前实际有多少"正片"视频文件(见_sum_real_episodes)——媒体库卡片
-    "未看集数"角标用这个数字当分母,不用AnimeCatalog.total_episodes(那个只挂在单个
-    bgm_id上,家族合并的文件夹会算错)。顺手核对一遍播放记录里有没有文件已经不存在了
-    (见_flag_stale_playback_records)。
-    返回(正片视频文件数, 正片桶里已看的文件数, 本次扫描时的目录签名字符串);
-    文件夹不存在时返回None,不写0(0是"确实扫到0集",跟"没扫过/扫不到"要分开)。"""
+def _read_episode_structure(db: Session, library_root: Path, media):
     anime_path = library_root / media.folder_name
     signature = _folder_structure_signature(anime_path)
     if signature is None:
-        return None
+        raise FileNotFoundError(str(anime_path))
     family_root = None
     if media.bgm_id:
         family_root = bgm_series_cache.cached_auto_root(db, media.bgm_id) or media.bgm_id
     extra_buckets = bgm_series_cache.family_work_title_buckets(db, family_root)
     structure = scan_local_folder_structure(anime_path, library_root, extra_buckets)
-    _flag_stale_playback_records(db, media.folder_name, structure)
-    count = _sum_real_episodes(structure)
-    watched = _count_watched_real_episodes(db, media.folder_name, structure)
-    return count, watched, _serialize_signature(signature)
+    if _folder_structure_signature(anime_path) != signature:
+        raise OSError("Directory changed during reconciliation")
+    return structure, _serialize_signature(signature)
 
 
 def recompute_episode_counts(db: Session, folder_name: str) -> None:
-    """当场把这个文件夹的"未看集数"角标两列(episode_file_count / watched_episode_count)
-    连同目录签名一起重算落库。给 services/organize.py 整理入库后调用——不再只是置 NULL
-    等 /library/scan 后台补课或用户进详情页,那样 RSS 追更下了新一集角标要好久才更新。
-    文件夹当前不可达(_count_episode_files 返回 None)时保持原值不动,不写 0。"""
-    media = (
-        db.query(models.LocalMedia)
-        .filter(models.LocalMedia.folder_name == folder_name)
-        .first()
-    )
-    if not media:
+    """首次建清单或显式调整归属时，仅重建指定番剧的清单。"""
+    media = db.query(models.LocalMedia).filter_by(folder_name=folder_name).first()
+    if media is None:
         return
+    structure, signature = _read_episode_structure(db, get_library_root(db), media)
+    library_inventory.replace(db, media, structure, signature)
     refresh_folder_size(media, get_library_root(db))
-    result = _count_episode_files(db, get_library_root(db), media)
-    if result is None:
-        return
-    count, watched, signature = result
-    media.episode_file_count = count
-    media.watched_episode_count = watched
-    media.episode_count_signature = signature
-    media.episode_count_updated_at = datetime.now()
     db.commit()
+    library_inventory.changed()
 
 
 # 角标"批量搬家"保护:regroup 这类会搬一大批文件的任务开始时 +1 进行中计数,结束
-# (最后同步重算完角标)时 generation +1、计数 -1。后台补算(_backfill_...)在任务
+# (最后同步重算完角标)时 generation +1、计数 -1。显式对账在任务
 # 进行中直接跳过,并且如果它读盘期间发生过搬家任务(generation 变了),丢弃自己的
 # 写回结果——否则它读到的"搬到一半"的旧数会盖掉任务结束时的精确重算值。
 _count_task_lock = threading.Lock()
@@ -494,79 +411,59 @@ def _count_task_end() -> None:
         _count_generation += 1
 
 
-def _backfill_missing_episode_counts(library_root: Path) -> None:
-    """后台任务(不阻塞调用方):刷新"未看集数"角标要用的episode_file_count缓存列。
-    不是只补NULL行——如果只看NULL,一个文件夹只要曾经被扫过一次,之后哪怕手动往里面
-    拖了新文件(没走delete/regroup/自动整理入库这几个精确算术更新的路径),这个数字会
-    永远卡在旧值,角标越来越不准。所以这里对**每一行**都先用_folder_structure_signature
-    做一次廉价核对(一次scandir,不遍历文件),签名跟上次落库时不一致(或本来就是NULL)
-    才会被丢进线程池真正重扫;签名没变的行直接跳过,不产生额外磁盘IO。
-    每个线程各开一个session,互不干扰,扫完统一在主线程里落库。"""
+def _reconcile_episode_counts(library_root: Path, only_folders: set[str] | None = None) -> list[str]:
+    """Explicit reconciliation reads every selected tree, including nested manual changes."""
     from concurrent.futures import ThreadPoolExecutor
 
     with _count_task_lock:
-        if _count_task_running:
-            return  # 有搬家任务在进行,等它结束后自己会精确重算,下一次扫描再补
-        start_generation = _count_generation
+        running = _count_task_running > 0
+        generation = _count_generation
+    with SessionLocal() as db:
+        query = db.query(models.LocalMedia)
+        if only_folders is not None:
+            query = query.filter(models.LocalMedia.folder_name.in_(only_folders))
+        rows = query.all()
+        snapshots = {m.id: (m.folder_name, m.episode_count_updated_at, m.episode_file_inventory) for m in rows}
+    if running:
+        return [row[0] for row in snapshots.values()]
 
-    db = SessionLocal()
-    try:
-        rows = db.query(
-            models.LocalMedia.id,
-            models.LocalMedia.folder_name,
-            models.LocalMedia.episode_file_count,
-            models.LocalMedia.watched_episode_count,
-            models.LocalMedia.episode_count_signature,
-        ).all()
-    finally:
-        db.close()
-
-    stale_ids: list[int] = []
-    for media_id, folder_name, count, watched, stored_signature in rows:
-        if count is None or watched is None:  # 任一列缺 → 重扫,两列成对补齐
-            stale_ids.append(media_id)
-            continue
-        current_signature = _serialize_signature(_folder_structure_signature(library_root / folder_name))
-        if current_signature != stored_signature:
-            stale_ids.append(media_id)
-
-    if not stale_ids:
-        return
-
-    def _scan_one(media_id: int):
-        thread_db = SessionLocal()
+    def scan_one(media_id):
         try:
-            media = thread_db.query(models.LocalMedia).filter(models.LocalMedia.id == media_id).first()
-            if media is None:
-                return media_id, None
-            return media_id, _count_episode_files(thread_db, library_root, media)
-        except Exception as e:
-            print(f"[LIBRARY] 补全未看集数角标失败 media_id={media_id}: {e}")
+            with SessionLocal() as db:
+                media = db.query(models.LocalMedia).filter_by(id=media_id).first()
+                return media_id, _read_episode_structure(db, library_root, media) if media else None
+        except Exception as exc:
+            print(f"[LIBRARY] reconciliation failed media_id={media_id}: {exc}")
             return media_id, None
-        finally:
-            thread_db.close()
 
-    with ThreadPoolExecutor(max_workers=12) as pool:
-        results = list(pool.map(_scan_one, stale_ids))
-
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(scan_one, snapshots))
     with _count_task_lock:
-        if _count_task_running or _count_generation != start_generation:
-            return  # 读盘期间发生过搬家任务,这批结果可能是搬到一半的旧数,丢弃
-    db = SessionLocal()
-    try:
+        if _count_task_running or generation != _count_generation:
+            return [row[0] for row in snapshots.values()]
+    failed = []
+    with SessionLocal() as db:
         for media_id, result in results:
+            folder_name, updated_at, inventory = snapshots[media_id]
             if result is None:
+                failed.append(folder_name)
                 continue
-            count, watched, signature = result
-            media = db.query(models.LocalMedia).filter(models.LocalMedia.id == media_id).first()
-            if media:
-                media.episode_file_count = count
-                media.watched_episode_count = watched
-                media.episode_count_signature = signature
-                media.episode_count_updated_at = datetime.now()
+            # Claim the row before publishing a snapshot. Newer archive/watch writes win.
+            claimed = db.query(models.LocalMedia).filter(
+                models.LocalMedia.id == media_id,
+                models.LocalMedia.episode_count_updated_at == updated_at,
+                models.LocalMedia.episode_file_inventory == inventory,
+            ).update({models.LocalMedia.episode_count_updated_at: datetime.now()}, synchronize_session=False)
+            if not claimed:
+                failed.append(folder_name)
+                continue
+            media = db.query(models.LocalMedia).filter_by(id=media_id).one()
+            structure, signature = result
+            library_inventory.replace(db, media, structure, signature)
         db.commit()
-    finally:
-        db.close()
+    _detail_structure_cache.clear()
+    library_inventory.changed()
+    return failed
 
 
 def get_latest_activity(anime_path: Path) -> datetime | None:
@@ -1477,17 +1374,57 @@ def repair_split_bgm_folders(library_root: Path, db: Session) -> list[int]:
     return recovered
 
 
+_library_scan_task: asyncio.Task | None = None
+_library_scan_folders: set[str] | None = None
+
+
 @router.get("/library/scan")
-async def scan_and_update_library(background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+async def scan_and_update_library(background_tasks: BackgroundTasks, db: Session = Depends(get_db),
+                                  folder: Annotated[list[str] | None, Query()] = None):
+    """客户端启动、休眠恢复和手动刷新共用；并发请求合并，响应即对账结束。"""
+    global _library_scan_task, _library_scan_folders
+    requested = set(folder) if folder else None
+    while _library_scan_task is not None and not _library_scan_task.done():
+        active_folders = _library_scan_folders
+        result = await asyncio.shield(_library_scan_task)
+        if active_folders is None or requested is not None and requested.issubset(active_folders):
+            db.expire_all()
+            return result
+
+    def run_scan():
+        with SessionLocal() as scan_db:
+            return _scan_and_update_library(background_tasks, scan_db, requested)
+
+    _library_scan_folders = requested
+    _library_scan_task = asyncio.create_task(run_in_threadpool(run_scan))
+    result = await asyncio.shield(_library_scan_task)
+    db.expire_all()
+    return result
+
+
+def _scan_and_update_library(background_tasks: BackgroundTasks, db: Session,
+                             only_folders: set[str] | None = None):
     """
     扫描媒体库。扫描后，如果发现新绑定的 bgm_id，会自动异步向 Bangumi 请求最新的数据
     """
     library_root = get_library_root(db)
-    print("正在扫盘，目标路径：", library_root.resolve())
-
-    if not library_root.exists():
-        print(f"警告：目标路径 {library_root} 不存在，请检查设置页面配置！")
-        return {"message": f"Library root {library_root} does not exist.", "added": [], "current_total": 0}
+    if not library_root.is_dir():
+        raise HTTPException(503, "媒体库当前无法访问，保留原有记录，请连接恢复后重试")
+    with _count_task_lock:
+        if _count_task_running:
+            return {"pending": True, "retry_folders": list(only_folders or [])}
+    if only_folders is not None:
+        # 首轮失败后，用户也可能已删掉该文件夹；成功读取父目录后才确认删除。
+        with os.scandir(library_root) as entries:
+            present = {entry.name for entry in entries if entry.is_dir()}
+        missing = only_folders - present
+        if missing:
+            db.query(models.LocalMedia).filter(models.LocalMedia.folder_name.in_(missing)).delete(synchronize_session=False)
+            db.commit()
+            library_inventory.changed()
+        only_folders = only_folders & present
+        failed = _reconcile_episode_counts(library_root, only_folders)
+        return {"pending": bool(failed), "retry_folders": failed}
 
     # 标题里的 / 会被 Windows 拆成两层目录,先并回去再按顶层名字认 [bgm-id]。
     for bgm_id in repair_split_bgm_folders(library_root, db):
@@ -1527,6 +1464,16 @@ async def scan_and_update_library(background_tasks: BackgroundTasks, db: Session
                 if catalog_match:
                     bgm_id = catalog_match.bgm_id
 
+            # 同一 Bangumi 条目只有一个旧目录消失、一个新目录出现时，视为文件夹改名。
+            missing = [m for m in db_media if m.folder_name not in local_folder_set and m.bgm_id == bgm_id] if bgm_id else []
+            matching_new = [name for name in local_folders if name not in db_folder_names
+                            and (match := bgm_pattern.search(name)) and int(match.group(1)) == bgm_id]
+            if len(missing) == 1 and len(matching_new) == 1:
+                old_name = missing[0].folder_name
+                _retarget_split_folder_rows(db, old_name, old_name, folder, bgm_id)
+                added.append(folder)
+                continue
+
             new_media = models.LocalMedia(folder_name=folder, bgm_id=bgm_id)
             db.add(new_media)
             added.append(folder)
@@ -1549,16 +1496,11 @@ async def scan_and_update_library(background_tasks: BackgroundTasks, db: Session
         media.latest_activity_at = folder_mtimes.get(media.folder_name)
     db.commit()
 
-    # 媒体库卡片"未看集数"角标:挂载页面/切回tab/点这个按钮都会走到这里,顺手把还没扫过
-    # 集数的文件夹补一遍——扔进background_tasks,不阻塞这个接口本身的响应。开关关掉时
-    # 完全跳过,不产生任何这个功能相关的磁盘IO。
-    if get_setting(
-        db, "library_unwatched_badge_enabled", config_store.DEFAULTS["library_unwatched_badge_enabled"]
-    ) == "true":
-        background_tasks.add_task(_backfill_missing_episode_counts, library_root)
-
-    background_tasks.add_task(refresh_library_sizes, library_root)
-    return {"status": "success", "added": added, "current_total": len(local_folders)}
+    # 显式对账必须检查完整清单，不能只靠浅层目录时间判断手动的深层增删。
+    failed = _reconcile_episode_counts(library_root)
+    refresh_library_sizes(library_root)
+    return {"status": "success", "added": added, "current_total": len(local_folders),
+            "pending": bool(failed), "retry_folders": failed}
 
 
 @router.get("/library/folder-sizes")
@@ -1575,9 +1517,8 @@ async def list_library_animes(background_tasks: BackgroundTasks, db: Session = D
     【重要修改】：不再保留左右侧原名对比。如果能取到 Bangumi 数据，直接使用 Bangumi 整理后的
     “中文标题”、“图片封面”、“剧集简介”、“总集数” 融合成一张卡片数据向前端渲染。
 
-    读接口:不做全量扫盘(见GET /library/scan——全量扫盘入口,由前端挂载时和
-    "刷新 & 扫盘"按钮显式调用),只在开了"未看集数"角标时顺手丢一个后台补课任务
-    (_backfill_missing_episode_counts,内部按目录签名廉价短路,几乎不产生 IO)。
+    读接口:不做全量扫盘(见GET /library/scan——全量扫盘入口,由客户端启动、休眠恢复和
+    "刷新 & 扫盘"按钮显式调用)。本接口只读数据库计数，不触发文件系统校准。
     也不再服务端排序(排序字段 latest_activity_at/last_watched_at 本来就随这个接口
     返回,前端本地排序即可)。
     """
@@ -1594,17 +1535,11 @@ async def list_library_animes(background_tasks: BackgroundTasks, db: Session = D
     )
 
     # "未看集数"角标:纯读两个缓存列(episode_file_count 正片总数 / watched_episode_count
-    # 正片已看数),不碰硬盘。两列由 _count_episode_files 同一次扫描算出、成对维护,读不到
+    # 正片已看数),不碰硬盘。两列按同一持久化清单维护，读不到
     # (任一为 None,还没被扫过)时角标直接不显示,不现扫。
     badge_enabled = get_setting(
         db, "library_unwatched_badge_enabled", config_store.DEFAULTS["library_unwatched_badge_enabled"]
     ) == "true"
-    # 触发一次后台补课:_backfill 内部"签名没变就跳过",这里加进来只是让 NULL 行 / 目录
-    # 变过的行在每次网格请求时持续被补/重试,不再只能靠挂载时那一次 /library/scan——
-    # 尤其 RSS 追更整理入库后 episode_file_count 会被置 None,不然要等用户手动扫盘。
-    if badge_enabled:
-        background_tasks.add_task(_backfill_missing_episode_counts, get_library_root(db))
-
     response_data = []
     for media in local_medias:
         # 兜底默认值：若未关联 Bangumi，显示本地文件夹名去除 [bgm-xxx] 的纯文本
@@ -1720,17 +1655,6 @@ def get_anime_seasons_and_episodes(folder_name: str, db: Session = Depends(get_d
     else:
         base_structure = scan_local_folder_structure(anime_path, library_root, extra_buckets)
         _detail_structure_cache[folder_name] = (cache_key, base_structure)
-
-    # 顺手更新"未看集数"角标用的缓存列:详情页本来就在算这个文件夹的真实结构,
-    # 免费拿到准确数字,不用等/library/scan的后台补课轮到这个文件夹。同时核对一遍
-    # 播放记录里有没有文件已经不在磁盘上了(见_flag_stale_playback_records)。
-    if media:
-        _flag_stale_playback_records(db, folder_name, base_structure)
-        media.episode_file_count = _sum_real_episodes(base_structure)
-        media.watched_episode_count = _count_watched_real_episodes(db, folder_name, base_structure)
-        media.episode_count_signature = _serialize_signature(signature)
-        media.episode_count_updated_at = datetime.now()
-        db.commit()
 
     # 提取已播放记录
     watched_records = db.query(models.PlaybackRecord).filter(
@@ -2084,7 +2008,7 @@ def delete_episode(req: EpisodeDeleteRequest, db: Session = Depends(get_db)):
     if media:
         refresh_folder_size(media, library_root)
     is_real_episode = _is_real_episode  # 删文件前就算好的(见上)
-    if media and media.episode_file_count is not None and is_real_episode:
+    if media and library_inventory.load(media) is None and media.episode_file_count is not None and is_real_episode:
         media.episode_file_count = max(media.episode_file_count - 1, 0)
         media.episode_count_updated_at = datetime.now()
         # 分子跟着分母走:被删的这一集之前看过(有非 stale 记录)的话,已看数也 -1,
@@ -2102,5 +2026,8 @@ def delete_episode(req: EpisodeDeleteRequest, db: Session = Depends(get_db)):
             if was_watched:
                 media.watched_episode_count = max(media.watched_episode_count - 1, 0)
 
+    if media is not None:
+        library_inventory.remove(db, media, req.rel_path)
     db.commit()
+    library_inventory.changed()
     return {"status": "success", "rel_path": req.rel_path}
