@@ -176,7 +176,7 @@ class PlaybackRecord(Base):
     # 对应的物理文件已经不在磁盘上了(比如重新下载了别的字幕组版本、旧文件被换掉/删掉),
     # 这条记录变成"查无实物"的历史脏数据。不物理删除(保留"确实看过"这段历史),但
     # 打上这个flag之后不再计入任何统计(尤其是"未看集数"角标的已看分子)。
-    # 由GET /library/detail发现文件不存在时顺手打;/library/scan的后台重扫也会顺带核对。
+    # 由services/library_inventory.store按持久化视频清单维护(对账/入库/删除/观看时)。
     is_stale = Column(Boolean, default=False, nullable=False)
 
 

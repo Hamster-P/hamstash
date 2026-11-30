@@ -128,7 +128,9 @@ def _refresh_episode_count(db: Session, folder_name: str, torrent_hash: str,
                            video_paths: list[str] | None = None) -> bool:
     """Commit inventory delta after files land; retries never double count."""
     try:
-        from routers.library import get_library_root, recompute_episode_counts, _rel_path_is_real_episode
+        from routers.library import (
+            get_latest_activity, get_library_root, recompute_episode_counts, _rel_path_is_real_episode,
+        )
         root = get_library_root(db)
         rows = db.query(RenamedFile).filter_by(torrent_hash=torrent_hash, status="done").all()
         renamed = {row.original_path.replace("\\", "/"): row.target_relative_path.replace("\\", "/")
@@ -142,7 +144,12 @@ def _refresh_episode_count(db: Session, folder_name: str, torrent_hash: str,
         # qB rename/move is asynchronous: verify actual target files before counting.
         if not targets:
             return True
-        if any(not (root / path).is_file() for path in targets):
+        missing = sorted(path for path in targets if not (root / path).is_file())
+        if missing:
+            print(
+                f"[ORGANIZE] 有 {len(missing)} 个目标视频尚未找到,留到下一轮重试: "
+                f"hash={torrent_hash} 例如={missing[0]}"
+            )
             return False
         media = db.query(LocalMedia).filter_by(folder_name=folder_name).first()
         if media is None:
@@ -151,7 +158,8 @@ def _refresh_episode_count(db: Session, folder_name: str, torrent_hash: str,
             db.add(media)
             db.flush()
         files = library_inventory.load(media)
-        if files is None:
+        initialized = files is None
+        if initialized:
             # Initialize only this folder when it has no persisted inventory yet.
             recompute_episode_counts(db, folder_name)
         # 先取得数据库写锁再读取清单，避免归档覆盖对账刚发现的手动新增文件。
@@ -161,6 +169,8 @@ def _refresh_episode_count(db: Session, folder_name: str, torrent_hash: str,
         files = library_inventory.load(media)
         if files is None:
             return False
+        # 首次建清单时读盘结果已经包含新文件，无法对比，按有新增算。
+        has_new_video = initialized or bool(targets - files.keys())
         for original, target in renamed.items():
             old = folder_name + "/" + original
             if old != target:
@@ -168,6 +178,10 @@ def _refresh_episode_count(db: Session, folder_name: str, torrent_hash: str,
         for target in targets:
             files[target] = _rel_path_is_real_episode(db, media, target)
         library_inventory.store(db, media, files)
+        # "最新更新"排序：新视频直接进已有的 Season 子目录时根目录时间不变，所以以清单新增为准。
+        # 整理重试时清单里已经有它，不会把旧番反复往前顶。
+        library_inventory.bump_activity(
+            media, get_latest_activity(root / folder_name), datetime.now() if has_new_video else None)
         from services.folder_size import refresh_folder_size
         refresh_folder_size(media, root)
         db.commit()

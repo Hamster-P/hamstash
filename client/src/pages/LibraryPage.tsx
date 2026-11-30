@@ -252,7 +252,7 @@ export default function LibraryPage({ onSelectAnime, onManualMatch }: LibraryPag
     setSelectedAnime(null);
     setDetail(null);
     setAnimeMeta(null);
-    // 详情接口会校准未看计数，即使没有播放，返回时也要同步卡片上的旧缓存。
+    // 详情页里可能看过或删过分集，返回时用数据库里的最新计数覆盖卡片上的旧值。
     fetchAnimes(true);
   };
 

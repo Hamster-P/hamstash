@@ -537,7 +537,12 @@ async def scan_rename_mismatches(
         extra_buckets = bgm_series_cache.family_work_title_buckets(db, family_root)
 
         anime_path = library_root / media.folder_name
-        structure = scan_local_folder_structure(anime_path, library_root, extra_buckets)
+        try:
+            structure = scan_local_folder_structure(anime_path, library_root, extra_buckets)
+        except OSError as e:
+            # 目录已被手动删除(记录还没对账清掉)或暂时读不了：只跳过这一部。
+            print(f"[REPAIR] 读取目录失败,跳过: {media.folder_name}: {e}")
+            continue
         if not structure:
             continue
         all_rel_paths = _list_all_relpaths(anime_path, library_root)
@@ -937,7 +942,11 @@ async def scan_family_folder_merges(db: Session) -> list[dict]:
             extra_buckets = bgm_series_cache.family_work_title_buckets(db, main_bgm_id)
 
             secondary_path = library_root / secondary.folder_name
-            structure = scan_local_folder_structure(secondary_path, library_root, extra_buckets)
+            try:
+                structure = scan_local_folder_structure(secondary_path, library_root, extra_buckets)
+            except OSError as e:
+                print(f"[REPAIR] 读取目录失败,跳过: {secondary.folder_name}: {e}")
+                continue
             if not structure:
                 continue
 
@@ -1083,6 +1092,9 @@ async def apply_family_folder_merges(db: Session, selected_paths: set[str] | Non
             db.commit()
         removed_folders.append(folder_name)
 
+    if succeeded:
+        from services.library_inventory import changed
+        changed()
     return {"succeeded": succeeded, "skipped": skipped, "failed": failed, "removed_folders": removed_folders}
 
 

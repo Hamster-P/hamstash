@@ -6,6 +6,7 @@ import platform
 import asyncio
 import shutil
 import threading
+import traceback
 from pathlib import Path
 from typing import Annotated
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
@@ -121,6 +122,9 @@ def _bump_watched_episode_count(db: Session, req: "WatchedRequest", delta: int) 
         .first()
     )
     if media is not None:
+        # 先写入观看记录取得写锁，再重读清单，避免用归档/对账提交前的旧清单计数。
+        db.flush()
+        db.refresh(media)
         files = library_inventory.load(media)
         if files is not None:
             library_inventory.store(db, media, files)
@@ -411,6 +415,17 @@ def _count_task_end() -> None:
         _count_generation += 1
 
 
+def _count_task_state() -> tuple[int, int]:
+    with _count_task_lock:
+        return _count_task_running, _count_generation
+
+
+def _count_task_overlapped(before: tuple[int, int]) -> bool:
+    """对账期间有没有跟整理/搬家任务撞上。撞上导致的未完成要一直重试，不算目录读取失败。"""
+    running, generation = _count_task_state()
+    return bool(before[0] or running) or generation != before[1]
+
+
 def _reconcile_episode_counts(library_root: Path, only_folders: set[str] | None = None) -> list[str]:
     """Explicit reconciliation reads every selected tree, including nested manual changes."""
     from concurrent.futures import ThreadPoolExecutor
@@ -459,7 +474,11 @@ def _reconcile_episode_counts(library_root: Path, only_folders: set[str] | None 
                 continue
             media = db.query(models.LocalMedia).filter_by(id=media_id).one()
             structure, signature = result
+            previous = library_inventory.load(media)
             library_inventory.replace(db, media, structure, signature)
+            # 对账可能比整理任务先发现新视频。数量没变多(比如只是改名)不算更新。
+            if previous is not None and len(library_inventory.load(media)) > len(previous):
+                library_inventory.bump_activity(media, datetime.now())
         db.commit()
     _detail_structure_cache.clear()
     library_inventory.changed()
@@ -468,16 +487,9 @@ def _reconcile_episode_counts(library_root: Path, only_folders: set[str] | None 
 
 def get_latest_activity(anime_path: Path) -> datetime | None:
     """
-    只读番剧根目录自身的mtime(一次stat),不再额外iterdir()+逐个Season子目录
-    stat——新集入库固定走services/organize.py::_organize_single_torrent,不管
-    是否开自动改名,第一步永远是qbittorrent_client.set_torrent_location把这个
-    种子的文件整体落到番剧根目录下,然后才由renameFile相对路径调用挪进具体的
-    Season子文件夹;即使目标Season文件夹早就存在,"整体落到根目录"这一步依然
-    会先触碰一次根目录自身的mtime。所以根目录自己的mtime就足够反映"这部番最近
-    是不是有新内容落地",不需要再挨个看每个Season子文件夹。
-    (已知局限:如果绕开程序手动把文件直接拖进某个Season子文件夹,不会触发这里
-    的mtime变化,"最新更新"排序感知不到——这是"新集入库固定走organize.py"这个
-    前提下可以接受的取舍。)
+    只读番剧根目录自身的mtime(一次stat)。新视频直接进已有的Season子目录时它可能
+    不变,这种情况由归档/对账在清单新增视频时更新活动时间,见
+    library_inventory.bump_activity。
     """
     if not anime_path.exists():
         return None
@@ -1392,8 +1404,17 @@ async def scan_and_update_library(background_tasks: BackgroundTasks, db: Session
             return result
 
     def run_scan():
-        with SessionLocal() as scan_db:
-            return _scan_and_update_library(background_tasks, scan_db, requested)
+        try:
+            with SessionLocal() as scan_db:
+                return _scan_and_update_library(background_tasks, scan_db, requested)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            # 未处理异常的 500 绕过 CORS 中间件，前端读不到状态码，会当成断网一直重试。
+            traceback.print_exc()
+            # 读盘中途断开可以等恢复(503)；权限问题和其他错误重试有限次数(500)。
+            unavailable = isinstance(exc, OSError) and not isinstance(exc, PermissionError)
+            raise HTTPException(503 if unavailable else 500, f"媒体库对账出错: {exc}") from exc
 
     _library_scan_folders = requested
     _library_scan_task = asyncio.create_task(run_in_threadpool(run_scan))
@@ -1410,9 +1431,9 @@ def _scan_and_update_library(background_tasks: BackgroundTasks, db: Session,
     library_root = get_library_root(db)
     if not library_root.is_dir():
         raise HTTPException(503, "媒体库当前无法访问，保留原有记录，请连接恢复后重试")
-    with _count_task_lock:
-        if _count_task_running:
-            return {"pending": True, "retry_folders": list(only_folders or [])}
+    task_state = _count_task_state()
+    if task_state[0]:
+        return {"pending": True, "busy": True, "retry_folders": list(only_folders or [])}
     if only_folders is not None:
         # 首轮失败后，用户也可能已删掉该文件夹；成功读取父目录后才确认删除。
         with os.scandir(library_root) as entries:
@@ -1424,7 +1445,8 @@ def _scan_and_update_library(background_tasks: BackgroundTasks, db: Session,
             library_inventory.changed()
         only_folders = only_folders & present
         failed = _reconcile_episode_counts(library_root, only_folders)
-        return {"pending": bool(failed), "retry_folders": failed}
+        return {"pending": bool(failed), "retry_folders": failed,
+                "busy": bool(failed) and _count_task_overlapped(task_state)}
 
     # 标题里的 / 会被 Windows 拆成两层目录,先并回去再按顶层名字认 [bgm-id]。
     for bgm_id in repair_split_bgm_folders(library_root, db):
@@ -1493,14 +1515,15 @@ def _scan_and_update_library(background_tasks: BackgroundTasks, db: Session,
     # 刷新每部番的"最近活动时间",不止新增文件夹——已有番剧新增文件也要能反映到排序上。
     # 直接用上面scandir已经拿到的mtime,不再对每部番单独get_latest_activity(再stat一次)。
     for media in db.query(models.LocalMedia).all():
-        media.latest_activity_at = folder_mtimes.get(media.folder_name)
+        library_inventory.bump_activity(media, folder_mtimes.get(media.folder_name))
     db.commit()
 
     # 显式对账必须检查完整清单，不能只靠浅层目录时间判断手动的深层增删。
     failed = _reconcile_episode_counts(library_root)
     refresh_library_sizes(library_root)
     return {"status": "success", "added": added, "current_total": len(local_folders),
-            "pending": bool(failed), "retry_folders": failed}
+            "pending": bool(failed), "retry_folders": failed,
+            "busy": bool(failed) and _count_task_overlapped(task_state)}
 
 
 @router.get("/library/folder-sizes")

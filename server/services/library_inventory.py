@@ -23,6 +23,11 @@ def revision() -> str:
         return f"{_revision_prefix}:{_revision}"
 
 
+def bump_activity(media, *times: datetime | None) -> None:
+    """“最新更新”时间只往后走：根目录时间看不到子目录里的新文件，不能拿它覆盖回旧值。"""
+    media.latest_activity_at = max((t for t in (media.latest_activity_at, *times) if t), default=None)
+
+
 def load(media) -> dict[str, bool] | None:
     try:
         data = json.loads(media.episode_file_inventory or "null")
@@ -35,6 +40,8 @@ def load(media) -> dict[str, bool] | None:
 
 def store(db, media, files: dict[str, bool]) -> None:
     """调用方与文件登记/观看操作在同一事务提交；这里不提交。"""
+    # 生产会话关闭了 autoflush：不先写入，刚新增/删除/搬走的观看记录查询时仍是旧状态。
+    db.flush()
     records = db.query(models.PlaybackRecord).filter_by(folder_name=media.folder_name).all()
     names = {path.rsplit("/", 1)[-1] for path in files}
     watched = set()

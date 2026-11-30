@@ -15,7 +15,7 @@ from sqlalchemy.orm import sessionmaker
 
 import models
 from routers import library
-from services import organize
+from services import library_inventory, library_repair, organize
 from services.runtime_logging import configure_stdio
 
 
@@ -32,7 +32,8 @@ class EpisodeCountTests(unittest.IsolatedAsyncioTestCase):
                                     connect_args={"check_same_thread": False})
         models.Base.metadata.create_all(self.engine)
         self.addCleanup(self.engine.dispose)
-        self.sessions = sessionmaker(bind=self.engine)
+        # 必须跟 database.SessionLocal 一致：autoflush 打开会掩盖“写完没入库就查询”的问题。
+        self.sessions = sessionmaker(autocommit=False, autoflush=False, bind=self.engine)
         self.db = self.sessions()
         self.addCleanup(self.db.close)
         self.db.add_all([
@@ -258,6 +259,115 @@ class EpisodeCountTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.db.query(models.LocalMedia).one().watched_episode_count, 9)
             library.unmark_watched(request, self.db)
             self.assertEqual(self.db.query(models.LocalMedia).one().watched_episode_count, 8)
+
+    def counts(self, folder=None):
+        with self.sessions() as db:
+            media = db.query(models.LocalMedia).filter_by(folder_name=folder or self.folder).one()
+            return media.episode_file_count, media.watched_episode_count
+
+    def test_each_watch_request_is_counted_immediately(self):
+        self.add_eighth()
+        (self.season / "Anime - S01E09.mkv").write_bytes(b"video")
+        self.initialize_inventory()
+        self.assertEqual(self.counts(), (10, 8))
+        for action, name, expected in (
+            (library.mark_as_watched, "Anime - S01E08.mkv", 9),
+            (library.mark_as_watched, "Anime - S01E09.mkv", 10),
+            (library.unmark_watched, "Anime - S01E09.mkv", 9),
+        ):
+            with self.sessions() as db:  # 每个请求一个新会话，跟 get_db 一致
+                action(library.WatchedRequest(folder_name=self.folder, filename=name), db)
+            self.assertEqual(self.counts(), (10, expected))
+
+    def test_moving_watched_episode_updates_both_folders(self):
+        other = "Other anime"
+        (self.root / other / "Season 01").mkdir(parents=True)
+        with self.sessions() as db:
+            media = models.LocalMedia(folder_name=other)
+            db.add(media)
+            library_inventory.store(db, media, {other + "/Season 01/x.mkv": True})
+            db.commit()
+        name = "Anime - S01E01.mkv"
+        with self.sessions() as db:
+            library_repair.move_media_file_with_sync(
+                db, self.root, f"{self.folder}/Season 01/{name}", f"{other}/Season 01/{name}")
+            db.commit()
+        self.assertEqual(self.counts(), (7, 7))
+        self.assertEqual(self.counts(other), (2, 1))
+        with self.sessions() as db:
+            self.assertEqual(db.query(models.PlaybackRecord).filter_by(is_stale=True).count(), 0)
+
+    def age_activity(self, when):
+        """番剧根目录时间和已记录的活动时间都停在过去。"""
+        os.utime(self.anime, (when.timestamp(), when.timestamp()))
+        self.db.query(models.LocalMedia).one().latest_activity_at = when
+        self.db.commit()
+
+    def activity(self):
+        with self.sessions() as db:
+            return db.query(models.LocalMedia).filter_by(folder_name=self.folder).one().latest_activity_at
+
+    def archive_eighth(self):
+        return organize._refresh_episode_count(self.db, self.folder, "test", ["Season 01/Anime - S01E08.mkv"])
+
+    def test_archive_into_existing_season_updates_latest_activity_once(self):
+        self.add_eighth()
+        self.age_activity(datetime(2020, 1, 2))  # 新视频进已有季度目录，根目录时间不变
+        started = datetime.now()
+        self.assertTrue(self.archive_eighth())
+        self.assertGreaterEqual(self.activity(), started)
+        # 打标签失败等原因导致下一轮重试时，不能再把它往前顶。
+        self.age_activity(datetime(2021, 1, 2))
+        self.assertTrue(self.archive_eighth())
+        self.assertEqual(self.activity(), datetime(2021, 1, 2))
+
+    def test_full_scan_never_moves_latest_activity_backwards(self):
+        self.age_activity(datetime(2020, 1, 2))
+        self.db.query(models.LocalMedia).one().latest_activity_at = datetime(2025, 1, 2)
+        self.db.commit()
+        library._scan_and_update_library(BackgroundTasks(), self.db)
+        self.assertEqual(self.activity(), datetime(2025, 1, 2))
+
+    def test_reconciliation_bumps_activity_only_for_added_videos(self):
+        self.age_activity(datetime(2020, 1, 2))
+        self.assertEqual(library._reconcile_episode_counts(self.root), [])
+        self.assertEqual(self.activity(), datetime(2020, 1, 2))
+        (self.season / "Anime - S01E01.mkv").rename(self.season / "Renamed - S01E01.mkv")
+        self.initialize_inventory()
+        self.age_activity(datetime(2020, 1, 2))
+        self.add_eighth()
+        started = datetime.now()
+        for _ in range(5):  # Windows 目录时间偶尔滞后，跟客户端一样重试
+            if not library._reconcile_episode_counts(self.root):
+                break
+            time.sleep(.02)
+        self.assertGreaterEqual(self.activity(), started)
+
+    async def test_scan_errors_are_readable_by_the_client(self):
+        # 必须转成 HTTPException：未处理异常的 500 不带 CORS 头，前端会误当断网。
+        for error, status in ((RuntimeError("boom"), 500), (PermissionError("denied"), 500),
+                              (OSError("network share lost"), 503), (HTTPException(503, "offline"), 503)):
+            with self.subTest(error=error), patch.object(library, "_scan_and_update_library", side_effect=error):
+                with self.assertRaises(HTTPException) as raised:
+                    await library.scan_and_update_library(BackgroundTasks(), self.db)
+                self.assertEqual(raised.exception.status_code, status)
+
+    async def test_repair_scan_skips_folder_removed_outside_app(self):
+        gone = "Removed anime [bgm-1]"
+        self.db.add(models.LocalMedia(folder_name=gone, bgm_id=1))
+        self.db.commit()
+        with patch.object(library_repair, "_resolve_season_table", new=AsyncMock(return_value={})):
+            self.assertEqual(await library_repair.scan_rename_mismatches(self.db, only_folders={gone}), [])
+
+    def test_scan_tells_organize_waits_apart_from_read_failures(self):
+        library._count_task_begin()
+        try:
+            self.assertTrue(library._scan_and_update_library(BackgroundTasks(), self.db, {self.folder})["busy"])
+        finally:
+            library._count_task_end()
+        with patch.object(library, "_read_episode_structure", side_effect=PermissionError("denied")):
+            result = library._scan_and_update_library(BackgroundTasks(), self.db, {self.folder})
+        self.assertEqual((result["pending"], result["busy"]), (True, False))
 
     async def test_unicode_title_organizes_updates_count_and_finishes(self):
         staging = Path(self.temp.name) / "下载临时文件夹" / self.folder
