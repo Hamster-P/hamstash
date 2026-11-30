@@ -52,6 +52,9 @@ class EpisodeCountTests(unittest.IsolatedAsyncioTestCase):
         self.session_patch = patch.object(library, "SessionLocal", self.sessions)
         self.session_patch.start()
         self.addCleanup(self.session_patch.stop)
+        waits_patch = patch.dict(organize._missing_target_waits, clear=True)
+        waits_patch.start()
+        self.addCleanup(waits_patch.stop)
         database_patch = patch("database.SessionLocal", self.sessions)
         database_patch.start()
         self.addCleanup(database_patch.stop)
@@ -186,6 +189,73 @@ class EpisodeCountTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(organize._refresh_episode_count(self.db, self.folder, "test", ["08.mkv"]))
         media = self.db.query(models.LocalMedia).one()
         self.assertEqual((media.episode_file_count, media.watched_episode_count), (8, 8))
+
+    def refresh_at(self, seconds, videos):
+        with patch.object(organize.time, "monotonic", return_value=seconds):
+            return organize._refresh_episode_count(self.db, self.folder, "stuck", videos)
+
+    def test_archive_gives_up_on_a_target_that_never_appears(self):
+        self.add_eighth()
+        videos = ["Season 01/Anime - S01E08.mkv", "Season 01/Deleted - S01E09.mkv"]
+        self.assertFalse(self.refresh_at(0, videos))
+        self.assertFalse(self.refresh_at(300, videos))
+        self.assertEqual(self.counts(), (8, 8))
+        self.assertTrue(self.refresh_at(600, videos))
+        self.assertEqual(self.counts(), (9, 8))  # 只计实际存在的第 8 集
+
+    def test_archive_needs_both_enough_time_and_enough_rounds(self):
+        videos = ["Season 01/Deleted - S01E09.mkv"]
+        self.assertFalse(self.refresh_at(0, videos))
+        self.assertFalse(self.refresh_at(3600, videos))  # 轮询间隔很长时，只看过两次不放弃
+        self.assertTrue(self.refresh_at(7200, videos))
+
+    def test_archive_progress_restarts_the_wait(self):
+        videos = ["Season 01/Anime - S01E08.mkv", "Season 01/Deleted - S01E09.mkv"]
+        self.assertFalse(self.refresh_at(0, videos))
+        self.assertFalse(self.refresh_at(300, videos))
+        self.add_eighth()  # 还在陆续落地
+        self.assertFalse(self.refresh_at(600, videos))
+        self.assertFalse(self.refresh_at(900, videos))
+        self.assertTrue(self.refresh_at(1200, videos))
+
+    def test_archive_never_gives_up_while_library_is_offline(self):
+        videos = ["Season 01/Deleted - S01E09.mkv"]
+        with patch.object(library, "get_library_root", return_value=self.root / "offline"):
+            for seconds in (0, 600, 1200, 1800):
+                self.assertFalse(self.refresh_at(seconds, videos))
+        self.assertFalse(self.refresh_at(2400, videos))  # 恢复后重新计时
+
+    def test_archive_finishes_when_the_anime_folder_was_deleted(self):
+        self.anime.rename(self.root.parent / "moved away")
+        videos = ["Season 01/Anime - S01E01.mkv"]
+        self.assertFalse(self.refresh_at(0, videos))
+        self.assertFalse(self.refresh_at(300, videos))
+        self.assertTrue(self.refresh_at(600, videos))
+        self.assertEqual(self.counts(), (8, 8))  # 记录留给对账清理
+
+    def test_detail_skips_unreadable_subfolder_but_reconciliation_does_not(self):
+        locked = self.anime / "Locked"
+        locked.mkdir()
+        (locked / "Hidden.mkv").write_bytes(b"video")
+        real_scandir = os.scandir
+        def deny_locked(path="."):
+            if Path(path) == locked:
+                raise PermissionError("denied")
+            return real_scandir(path)
+        library._detail_structure_cache.clear()
+        self.addCleanup(library._detail_structure_cache.clear)
+        def names():
+            seasons = library.get_anime_seasons_and_episodes(self.folder, self.db)["seasons"]
+            return {ep["filename"] for episodes in seasons.values() for ep in episodes}
+        with patch.object(library.os, "scandir", side_effect=deny_locked):
+            visible = names()
+            self.assertIn("Anime - S01E01.mkv", visible)
+            self.assertNotIn("Hidden.mkv", visible)
+            self.assertEqual(library._reconcile_episode_counts(self.root), [self.folder])
+            names()
+        self.assertEqual(self.counts(), (8, 8))
+        # 权限恢复后目录时间不变，不完整的结果不能留在缓存里。
+        self.assertIn("Hidden.mkv", names())
 
     async def test_location_change_waits_until_qb_finishes_moving(self):
         with patch.object(organize.qbittorrent_client, "get_torrents_by_hashes", new=AsyncMock(side_effect=[

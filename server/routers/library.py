@@ -295,7 +295,8 @@ def _bucket_name_for_subdir(
 
 
 def scan_local_folder_structure(anime_path: Path, library_root: Path,
-                                extra_buckets: set[str] | None = None):
+                                extra_buckets: set[str] | None = None,
+                                skipped: list[OSError] | None = None):
     """
     扫描单部动漫文件夹下的物理结构。
 
@@ -305,6 +306,9 @@ def scan_local_folder_structure(anime_path: Path, library_root: Path,
     不传(或者家族缓存刚被reset_season_cache清空的窗口)时退化成原来的折叠行为:
     这些目录归进"Specials/Others",而services/library_repair.py会跳过这个桶——
     **只会少提改名建议,不会改错文件**,跟"Season 00"过去的表现一致。
+
+    skipped:默认任何子目录读不了都直接抛错(对账不能把读取失败当成剧集被删)。
+    只用于展示的调用方传一个列表进来,读不了的子目录会跳过并记进这个列表。
     """
     structure = {}
     library_root_str = str(library_root)
@@ -317,7 +321,10 @@ def scan_local_folder_structure(anime_path: Path, library_root: Path,
 
     def scan_failed(error: OSError) -> None:
         # os.walk 默认吞掉子目录读取错误，不能把一次 SMB 断连当成“这里没有剧集”。
-        raise error
+        if skipped is None:
+            raise error
+        print(f"[LIBRARY] 跳过读不了的子目录: {error}")
+        skipped.append(error)
 
     # 用os.scandir/os.walk代替pathlib的iterdir/rglob:scandir/walk的条目类型直接来自
     # 目录读取结果(DirEntry),不再对每个文件单独.is_file()触发一次stat——番剧目录里
@@ -1676,8 +1683,11 @@ def get_anime_seasons_and_episodes(folder_name: str, db: Session = Depends(get_d
     if cached and cached[0] == cache_key:
         base_structure = cached[1]
     else:
-        base_structure = scan_local_folder_structure(anime_path, library_root, extra_buckets)
-        _detail_structure_cache[folder_name] = (cache_key, base_structure)
+        skipped: list[OSError] = []
+        base_structure = scan_local_folder_structure(anime_path, library_root, extra_buckets, skipped)
+        # 不完整的结果不缓存：权限恢复后目录时间不变，缓存会一直缺这部分。
+        if not skipped:
+            _detail_structure_cache[folder_name] = (cache_key, base_structure)
 
     # 提取已播放记录
     watched_records = db.query(models.PlaybackRecord).filter(

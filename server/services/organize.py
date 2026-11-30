@@ -9,6 +9,7 @@
 import asyncio
 import os
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -124,6 +125,23 @@ async def _organize_completed_torrents() -> None:
         db.close()
 
 
+# qB 改名/搬移是异步的，目标文件晚到属于正常情况；长时间一直不到(多半被手动删除或移走)才放弃等待。
+# 轮询间隔可能很长，所以时间和轮数都要够。进程内记录，重启后重新等。
+MISSING_TARGET_GRACE_SECONDS = 600
+MISSING_TARGET_MIN_ROUNDS = 3
+_missing_target_waits: dict[str, tuple[frozenset[str], float, int]] = {}
+
+
+def _waited_long_enough(torrent_hash: str, missing: set[str]) -> bool:
+    now = time.monotonic()
+    paths, since, rounds = _missing_target_waits.get(torrent_hash, (None, now, 0))
+    if paths != missing:  # 缺的文件有变化说明还在陆续落地，重新计时
+        since, rounds = now, 0
+    rounds += 1
+    _missing_target_waits[torrent_hash] = (frozenset(missing), since, rounds)
+    return rounds >= MISSING_TARGET_MIN_ROUNDS and now - since >= MISSING_TARGET_GRACE_SECONDS
+
+
 def _refresh_episode_count(db: Session, folder_name: str, torrent_hash: str,
                            video_paths: list[str] | None = None) -> bool:
     """Commit inventory delta after files land; retries never double count."""
@@ -144,13 +162,21 @@ def _refresh_episode_count(db: Session, folder_name: str, torrent_hash: str,
         # qB rename/move is asynchronous: verify actual target files before counting.
         if not targets:
             return True
-        missing = sorted(path for path in targets if not (root / path).is_file())
+        missing = {path for path in targets if not (root / path).is_file()}
         if missing:
-            print(
-                f"[ORGANIZE] 有 {len(missing)} 个目标视频尚未找到,留到下一轮重试: "
-                f"hash={torrent_hash} 例如={missing[0]}"
-            )
-            return False
+            summary = f"{len(missing)} 个目标视频: hash={torrent_hash} 例如={min(missing)}"
+            if not root.is_dir():  # 整个媒体库连不上时什么都找不到，不能计入等待
+                _missing_target_waits.pop(torrent_hash, None)
+                print(f"[ORGANIZE] 媒体库暂时无法访问,留到下一轮重试 {summary}")
+                return False
+            if not _waited_long_enough(torrent_hash, missing):
+                print(f"[ORGANIZE] 尚未找到,留到下一轮重试 {summary}")
+                return False
+            print(f"[ORGANIZE] 长时间找不到,按现有文件结束整理(之后出现的文件刷新媒体库即可计入) {summary}")
+            if not (root / folder_name).is_dir():
+                _missing_target_waits.pop(torrent_hash, None)
+                return True  # 整个番剧目录都不在了，记录留给对账清理
+        present = targets - missing
         media = db.query(LocalMedia).filter_by(folder_name=folder_name).first()
         if media is None:
             match = re.search(r"\[bgm-(\d+)\]", folder_name)
@@ -170,12 +196,15 @@ def _refresh_episode_count(db: Session, folder_name: str, torrent_hash: str,
         if files is None:
             return False
         # 首次建清单时读盘结果已经包含新文件，无法对比，按有新增算。
-        has_new_video = initialized or bool(targets - files.keys())
+        has_new_video = initialized or bool(present - files.keys())
         for original, target in renamed.items():
             old = folder_name + "/" + original
-            if old != target:
+            # 放弃等待时，改名可能根本没发生：原文件还在就保留它。
+            if old != target and (target not in missing or not (root / old).is_file()):
                 files.pop(old, None)
-        for target in targets:
+        for target in missing:
+            files.pop(target, None)
+        for target in present:
             files[target] = _rel_path_is_real_episode(db, media, target)
         library_inventory.store(db, media, files)
         # "最新更新"排序：新视频直接进已有的 Season 子目录时根目录时间不变，所以以清单新增为准。
@@ -186,6 +215,7 @@ def _refresh_episode_count(db: Session, folder_name: str, torrent_hash: str,
         refresh_folder_size(media, root)
         db.commit()
         library_inventory.changed()
+        _missing_target_waits.pop(torrent_hash, None)
         return True
     except Exception as exc:
         db.rollback()
