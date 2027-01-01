@@ -117,3 +117,45 @@ def get_default_download_root() -> Path:
 def get_default_library_root() -> Path:
     """媒体库根目录默认值:安装目录下的 animelibrary 文件夹。"""
     return get_install_dir() / "animelibrary"
+
+
+def library_root_locked() -> bool:
+    """库根是否由部署环境固定(给了 LIBRARY_ROOT 环境变量)。
+    Docker/compose 下库根就是容器挂载点(/anime),且 server 与 qB 两容器必须看到同一路径,
+    客户端不允许随意改——改成别的路径会落到容器临时层、qB 也看不到,整条链路都会断。"""
+    return bool(os.getenv("LIBRARY_ROOT"))
+
+
+def download_root_locked() -> bool:
+    """下载暂存目录是否由部署环境固定(给了 DOWNLOAD_ROOT 环境变量)。同 library_root_locked。"""
+    return bool(os.getenv("DOWNLOAD_ROOT"))
+
+
+def server_port_locked() -> bool:
+    """后端监听端口是否由部署环境固定(给了 SERVER_PORT 环境变量)。Docker 下端口由容器 CMD
+    与 compose 映射决定,客户端改它没意义(容器内始终监听 SERVER_PORT)——故锁定。
+    Windows 一体版不设该 env(改从 settings.ini 读),仍可在设置页修改。"""
+    return bool(os.getenv("SERVER_PORT"))
+
+
+# 受部署环境(env)固定的设置键 -> 对应环境变量名。Docker/compose 给了这些 env 时,
+# 这几个设置由容器挂载点/映射决定,客户端改不了。
+_LOCKED_SETTING_ENV = {
+    "library_root": "LIBRARY_ROOT",
+    "download_root": "DOWNLOAD_ROOT",
+    "server_port": "SERVER_PORT",
+}
+
+
+def locked_setting_value(key: str) -> str | None:
+    """该设置键若由部署环境 env 固定,返回其 env 值(字符串),否则 None。
+
+    让所有读取点(read_ini / get_setting)在锁定时**一律以 env 为准**,凌驾于
+    DB/ini 里可能残留的旧值之上——确定性地消除「持久化旧值顶掉 env」这类问题,
+    不依赖任何一次性写入或启动时序。"""
+    env_name = _LOCKED_SETTING_ENV.get(key)
+    if env_name:
+        val = os.getenv(env_name)
+        if val:
+            return val
+    return None

@@ -58,6 +58,11 @@ def get_settings(db: Session = Depends(get_db)):
     return {
         "download_root": get_setting(db, "download_root", config_store.DEFAULTS["download_root"]),
         "library_root": get_setting(db, "library_root", config_store.DEFAULTS["library_root"]),
+        # 这两个路径是否由部署环境(Docker 的 LIBRARY_ROOT/DOWNLOAD_ROOT)固定、客户端不可改。
+        # 客户端据此把输入框置灰(本地一体版不设这俩 env,仍可自由修改)。
+        "library_root_locked": paths.library_root_locked(),
+        "download_root_locked": paths.download_root_locked(),
+        "server_port_locked": paths.server_port_locked(),
         "potplayer_path": get_setting(db, "potplayer_path", config_store.DEFAULTS["potplayer_path"]),
         "player_mode": get_setting(db, "player_mode", config_store.DEFAULTS["player_mode"]),
         "default_source": get_setting(db, "default_source", config_store.DEFAULTS["default_source"]),
@@ -123,6 +128,16 @@ def identity():
 
 @router.put("/settings")
 def update_settings(payload: SettingsUpdate, db: Session = Depends(get_db)):
+    # 部署环境固定的路径(Docker 的挂载点)客户端不允许改:直接用 env 值覆盖掉传入值,
+    # 忽略 payload(前端也会把输入框置灰)。这样既挡住"改成容器临时层里的别的路径"
+    # (那会让 qB 看不到、数据落到非持久层),也不触发下面的搬家迁移。
+    if paths.library_root_locked():
+        payload.library_root = os.environ["LIBRARY_ROOT"]
+    if paths.download_root_locked():
+        payload.download_root = os.environ["DOWNLOAD_ROOT"]
+    if paths.server_port_locked():
+        payload.server_port = int(os.environ["SERVER_PORT"])
+
     old_library_root = get_setting(db, "library_root", config_store.DEFAULTS["library_root"])
 
     # 防呆:禁止跨操作系统迁移(linux 路径 ↔ windows 路径)。后端跑在哪个 OS,库/下载目录就

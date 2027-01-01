@@ -22,7 +22,12 @@ from services.rss_poller import rss_poll_loop
 from services.library_health import library_root_health_loop
 from services.anime_meta_poller import anime_meta_poll_loop
 
-config_store.DEFAULTS["library_root"] = r"D:\AnimeLibrary"  # 找不到用户配置时的默认值
+# 本地一体版(Windows)没给 env 时,默认库根用 D:\AnimeLibrary(比安装目录下的
+# animelibrary 更合用户预期)。但 Docker/compose 会用环境变量 LIBRARY_ROOT 指定库根,
+# 此时必须以 env 为准——之前这里无条件覆盖,把 Docker 的 /anime 顶成了 D:\AnimeLibrary
+# (再被 resolve_library_root 剥成容器临时层里的 /AnimeLibrary),导致库根没落在挂载目录上。
+if not os.getenv("LIBRARY_ROOT"):
+    config_store.DEFAULTS["library_root"] = r"D:\AnimeLibrary"
 
 try:
     # library_root此刻可能不可达(网络共享/移动硬盘开机时经常比这个服务本身
@@ -76,6 +81,8 @@ def _resolved_library_root() -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # 锁定的库/下载目录/端口(Docker 的 env)一律以 env 为准——已在 config_store.read_ini 与
+    # services.common.get_setting 底层统一覆盖,这里读到的就是 env 值,无需再额外校正。
     # 占用锁:判定本实例对库目录是正常(独占写者)还是只读(被别的实例占用/目录不可达/锁写不进)。
     # 必须在启动写者循环之前。目录不可达时判为 pending(只读),library_root_health_loop 里的
     # 心跳会在它恢复可达且空闲时自动升级为正常。
@@ -132,7 +139,8 @@ app = FastAPI(title="Anime Hub API", lifespan=lifespan)
 # - OPTIONS 预检放行,交给外层 CORS 处理。
 API_KEY = os.getenv("API_KEY", "").strip()
 _AUTH_EXEMPT_PREFIXES = ("/media/",)
-_AUTH_EXEMPT_EXACT = {"/"}
+# /auth/status 放行:客户端连接前要先探测"这个后端要不要密钥",这一步本身不能要求密钥。
+_AUTH_EXEMPT_EXACT = {"/", "/auth/status"}
 
 
 def _provided_key(request) -> str:
@@ -173,6 +181,13 @@ app.add_middleware(
 @app.get("/")
 def read_root():
     return {"message": "Hello, Anime Hub!"}
+
+
+@app.get("/auth/status")
+def auth_status():
+    """公开端点(不需密钥):告诉客户端这个后端是否启用了共享密钥鉴权。
+    客户端连接编辑器据此决定要不要显示并强制填写「共享密钥」。"""
+    return {"auth_required": bool(API_KEY)}
 
 
 # 每个路由文件对应前端的一个画面,方便按页面定位/维护对应的接口

@@ -126,6 +126,10 @@ const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(function 
 ) {
   const [downloadRoot, setDownloadRoot] = useState("");
   const [libraryRoot, setLibraryRoot] = useState("");
+  // 这两个路径是否由部署环境(Docker 的挂载点)固定、不可在客户端修改(后端 GET /settings 返回)。
+  const [libraryRootLocked, setLibraryRootLocked] = useState(false);
+  const [downloadRootLocked, setDownloadRootLocked] = useState(false);
+  const [serverPortLocked, setServerPortLocked] = useState(false);
   // 新增：PotPlayer 路径状态
   const [potplayerPath, setPotplayerPath] = useState("");
   const [playerMode, setPlayerMode] = useState<"builtin" | "external">("external");
@@ -214,6 +218,9 @@ const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(function 
         };
         setDownloadRoot(next.downloadRoot);
         setLibraryRoot(next.libraryRoot);
+        setLibraryRootLocked(data.library_root_locked === true);
+        setDownloadRootLocked(data.download_root_locked === true);
+        setServerPortLocked(data.server_port_locked === true);
         setPotplayerPath(next.potplayerPath);
         setPlayerMode(next.playerMode);
         setPollMinutes(next.pollMinutes);
@@ -439,16 +446,22 @@ const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(function 
             value={downloadRoot}
             readOnly
             placeholder="D:\AnimeDownloads"
-            className="w-full rounded border border-border bg-ink px-3 py-2 text-sm text-paper outline-none placeholder:text-muted/60"
+            className={`w-full rounded border border-border bg-ink px-3 py-2 text-sm outline-none placeholder:text-muted/60 ${downloadRootLocked ? "text-muted" : "text-paper"}`}
           />
           <button
             type="button"
+            disabled={downloadRootLocked}
             onClick={() => handleBrowseDirectory("download")}
-            className="shrink-0 rounded-md border border-border px-3 py-2 font-mono text-xs text-muted transition-colors hover:border-vermillion hover:text-vermillion"
+            className="shrink-0 rounded-md border border-border px-3 py-2 font-mono text-xs text-muted transition-colors hover:border-vermillion hover:text-vermillion disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:border-border disabled:hover:text-muted"
           >
             浏览...
           </button>
         </div>
+        {downloadRootLocked && (
+          <p className="mt-2 font-mono text-[11px] text-muted">
+            由部署环境（Docker 挂载点）固定，不可在此修改；如需更改请调整容器的目录映射。
+          </p>
+        )}
       </div>
 
       <div className="mb-6 rounded-md border border-border bg-surface p-4">
@@ -462,16 +475,22 @@ const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(function 
             value={libraryRoot}
             readOnly
             placeholder="D:\AnimeLibrary"
-            className="w-full rounded border border-border bg-ink px-3 py-2 text-sm text-paper outline-none placeholder:text-muted/60"
+            className={`w-full rounded border border-border bg-ink px-3 py-2 text-sm outline-none placeholder:text-muted/60 ${libraryRootLocked ? "text-muted" : "text-paper"}`}
           />
           <button
             type="button"
+            disabled={libraryRootLocked}
             onClick={() => handleBrowseDirectory("library")}
-            className="shrink-0 rounded-md border border-border px-3 py-2 font-mono text-xs text-muted transition-colors hover:border-vermillion hover:text-vermillion"
+            className="shrink-0 rounded-md border border-border px-3 py-2 font-mono text-xs text-muted transition-colors hover:border-vermillion hover:text-vermillion disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:border-border disabled:hover:text-muted"
           >
             浏览...
           </button>
         </div>
+        {libraryRootLocked && (
+          <p className="mt-2 font-mono text-[11px] text-muted">
+            由部署环境（Docker 挂载点）固定，不可在此修改；如需更改请调整容器的目录映射。
+          </p>
+        )}
         {dirConflictError && (
           <p className="mt-2 font-mono text-[11px] text-vermillion">{dirConflictError}</p>
         )}
@@ -739,21 +758,29 @@ const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(function 
           min={1024}
           max={65535}
           step={1}
+          readOnly={serverPortLocked}
           value={serverPort}
           onKeyDown={(e) => {
             if (["e", "E", "+", "-", "."].includes(e.key)) e.preventDefault();
           }}
           onChange={(e) => {
-            const digitsOnly = e.target.value.replace(/[^0-9]/g, "");
-            setServerPort(digitsOnly === "" ? 0 : Math.min(Number(digitsOnly), 65535));
+            // 只过滤非数字,不在每次按键时夹紧——否则框里已有 17420,再输一位变 6 位就被
+            // Math.min 夹成 65535。超范围交给 onBlur 统一校正。
+            const digitsOnly = e.target.value.replace(/[^0-9]/g, "").slice(0, 5);
+            setServerPort(digitsOnly === "" ? 0 : Number(digitsOnly));
           }}
           onBlur={() => {
             if (serverPort < 1024 || serverPort > 65535) {
               setServerPort(savedSnapshot?.serverPort ?? 17420);
             }
           }}
-          className="w-40 rounded border border-border bg-ink px-3 py-2 text-sm text-paper outline-none focus:border-vermillion focus:ring-1 focus:ring-vermillion"
+          className={`w-40 rounded border border-border bg-ink px-3 py-2 text-sm outline-none focus:border-vermillion focus:ring-1 focus:ring-vermillion ${serverPortLocked ? "text-muted" : "text-paper"}`}
         />
+        {serverPortLocked && (
+          <p className="mt-2 font-mono text-[11px] text-muted">
+            由部署环境（Docker）固定，不可在此修改；如需更改请调整容器的端口映射。
+          </p>
+        )}
       </div>
         </>
       )}

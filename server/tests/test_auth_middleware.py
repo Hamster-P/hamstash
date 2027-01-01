@@ -23,6 +23,10 @@ def _build_app() -> TestClient:
     def root():
         return {"ok": True}
 
+    @app.get("/auth/status")
+    def auth_status():
+        return {"auth_required": bool(main.API_KEY)}
+
     return TestClient(app)
 
 
@@ -67,6 +71,19 @@ class AuthMiddlewareTests(unittest.TestCase):
         main.API_KEY = "secret"
         c = _build_app()
         self.assertEqual(c.get("/").status_code, 200)
+
+    def test_auth_status_exempt_and_reports_required(self):
+        # 启用鉴权:/auth/status 不带密钥也放行,且报告 auth_required=True
+        main.API_KEY = "secret"
+        c = _build_app()
+        res = c.get("/auth/status")
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.json()["auth_required"])
+
+    def test_auth_status_reports_not_required_when_no_key(self):
+        main.API_KEY = ""
+        c = _build_app()
+        self.assertFalse(c.get("/auth/status").json()["auth_required"])
 
 
 if __name__ == "__main__":

@@ -194,7 +194,7 @@ def get_library_root(db: Session) -> Path:
     2. 如果检测到程序运行在 Docker (Linux) 容器内，自动将其重写为容器内的映射路径 /AnimeLibrary。
     3. 如果运行在 Windows 宿主机，则保留原物理路径。
     """
-    raw_path = get_setting(db, "library_root", r"D:\AnimeLibrary")
+    raw_path = get_setting(db, "library_root", config_store.DEFAULTS["library_root"])
     return paths.resolve_library_root(raw_path)
 
 

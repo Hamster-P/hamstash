@@ -5,7 +5,14 @@
 import configparser
 import os
 
-from paths import get_default_download_root, get_default_library_root, get_settings_ini_default
+from paths import (
+    classify_path_os,
+    get_default_download_root,
+    get_default_library_root,
+    get_settings_ini_default,
+    is_linux_runtime,
+    locked_setting_value,
+)
 
 # 开发环境下放在源码目录的data/子目录;PyInstaller冻结成exe(Windows服务部署)时
 # 自动指向%ProgramData%\hamstash\settings.ini,详见paths.py。
@@ -74,13 +81,38 @@ def _ensure_dir() -> None:
         os.makedirs(d, exist_ok=True)
 
 
+def _drop_cross_os_roots(section: dict) -> None:
+    """持久化的 library_root / download_root 若属于另一个操作系统(例如 Linux 容器里
+    存着 Windows 盘符路径,或反之),在当前运行环境里是废值——丢弃它,让 DEFAULTS
+    (env 播种的 LIBRARY_ROOT / DOWNLOAD_ROOT,或本地默认)接管。
+
+    这样既满足「Docker 初始按 env」,也满足「后期用户改成**合法**(同 OS)路径时按用户的走」,
+    只把跨 OS 的残留/导入值(如 dev 的 D:\\AnimeLibrary 混进 Docker 卷)挡掉。"""
+    runtime = "linux" if is_linux_runtime() else "windows"
+    for key in ("library_root", "download_root"):
+        val = section.get(key)
+        if not val:
+            continue
+        fam = classify_path_os(val)
+        if fam != "unknown" and fam != runtime:
+            section.pop(key, None)
+
+
 def read_ini() -> dict:
     _ensure_dir()
     parser = configparser.ConfigParser()
     if os.path.exists(INI_PATH):
         parser.read(INI_PATH, encoding="utf-8")
     section = dict(parser["settings"]) if parser.has_section("settings") else {}
-    return {**DEFAULTS, **section}
+    _drop_cross_os_roots(section)
+    merged = {**DEFAULTS, **section}
+    # 受部署环境固定的键(Docker 的 LIBRARY_ROOT/DOWNLOAD_ROOT/SERVER_PORT)一律以 env 为准,
+    # 凌驾于 ini 里可能残留的旧值——确定性地消除「旧值顶掉 env」。
+    for key in ("library_root", "download_root", "server_port"):
+        v = locked_setting_value(key)
+        if v is not None:
+            merged[key] = v
+    return merged
 
 
 def write_ini(values: dict) -> None:

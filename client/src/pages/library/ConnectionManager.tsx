@@ -78,11 +78,38 @@ export default function ConnectionManager() {
   const [editing, setEditing] = useState<ConnectionProfile | null>(null);
   const [status, setStatus] = useState<HandshakeResult | null>(null);
   const [test, setTest] = useState<Record<string, { ok: boolean; message: string }>>({});
+  // 正在编辑的这个后端是否启用了鉴权(探测 /auth/status 得到)。null=未知/够不到后端。
+  // 据此决定「共享密钥」框显不显示、要不要强制填写——后端没设 API_KEY 就直接隐藏,不给用户增加理解负担。
+  const [authRequired, setAuthRequired] = useState<boolean | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
     // 当前激活档的握手状态(只读/前缀),给用户一个即时反馈。
     void runHandshake().then(setStatus);
   }, []);
+
+  // 编辑时探测目标后端是否需要密钥(防抖):/auth/status 是公开端点,不带密钥也能访问。
+  useEffect(() => {
+    if (!editing) {
+      setAuthRequired(null);
+      return;
+    }
+    let cancelled = false;
+    const handle = setTimeout(async () => {
+      try {
+        const base = await resolveBase(editing);
+        const res = await fetch(`${base}/auth/status`);
+        const data = (await res.json()) as { auth_required?: boolean };
+        if (!cancelled) setAuthRequired(data.auth_required === true);
+      } catch {
+        if (!cancelled) setAuthRequired(null); // 够不到后端=未知,先隐藏
+      }
+    }, 400);
+    return () => {
+      cancelled = true;
+      clearTimeout(handle);
+    };
+  }, [editing?.baseUrl, editing?.id]);
 
   const refresh = () => setList(listConnections());
 
@@ -95,9 +122,18 @@ export default function ConnectionManager() {
 
   const onSave = () => {
     if (!editing) return;
-    const name = editing.name.trim() || (editing.baseUrl.trim() ? editing.baseUrl.trim() : "本机");
-    upsertConnection({ ...editing, name });
+    // 后端启用了鉴权却没填密钥:拦下,强制必填(留空连不上)。
+    if (authRequired === true && !editing.key.trim()) {
+      setSaveError("该后端启用了鉴权，必须填写共享密钥");
+      return;
+    }
+    setSaveError(null);
+    const isLocal = !editing.baseUrl.trim();
+    const name = editing.name.trim() || (isLocal ? "本机" : editing.baseUrl.trim());
+    // 本地后端:前缀对它无意义且已隐藏,清掉可能残留的旧值,免得 handshake 拿它做无谓的前缀校验。
+    upsertConnection({ ...editing, name, localPrefix: isLocal ? "" : editing.localPrefix });
     setEditing(null);
+    setAuthRequired(null);
     refresh();
   };
 
@@ -124,8 +160,12 @@ export default function ConnectionManager() {
             <span className="text-green-600"> · 正常</span>
           ) : status.prefixReason === "linux-needs-prefix" ? (
             <span className="text-red-500"> · 该后端是 Linux 路径，必须填写本机播放前缀（已阻止播放）</span>
+          ) : status.prefixReason === "unreadable" ? (
+            <span className="text-red-500"> · 读不到本机前缀下的库标识：检查共享/盘符是否已映射、该目录下是否有 .hamstash_lock.json（已阻止播放）</span>
+          ) : status.prefixReason === "no-library-id" ? (
+            <span className="text-red-500"> · 后端未返回库标识，可能处于只读/未占用（检查 NAS 库目录写入权限）（已阻止播放）</span>
           ) : (
-            <span className="text-red-500"> · 本机播放前缀与该库不一致（已阻止播放）</span>
+            <span className="text-red-500"> · 本机前缀指向的是另一个库（已阻止播放）</span>
           )
         ) : status?.error ? (
           <span className="text-amber-500"> · 未连上（{status.error}）</span>
@@ -157,7 +197,11 @@ export default function ConnectionManager() {
                 切换
               </button>
             )}
-            <button className="rounded border border-border px-2 py-1 text-xs" onClick={() => setEditing({ ...c })}>
+            <button
+              className="rounded border border-border px-2 py-1 text-xs disabled:opacity-40 disabled:cursor-not-allowed"
+              disabled={editing?.id === c.id}
+              onClick={() => setEditing({ ...c })}
+            >
               编辑
             </button>
             {c.id !== activeId && (
@@ -169,7 +213,10 @@ export default function ConnectionManager() {
         ))}
       </div>
 
-      <button className="mt-3 rounded border border-border px-3 py-1 text-sm" onClick={() => setEditing(blankProfile())}>
+      <button
+        className="mt-3 rounded border border-border px-3 py-1 text-sm"
+        onClick={() => setEditing(blankProfile())}
+      >
         + 新增连接
       </button>
 
@@ -185,24 +232,35 @@ export default function ConnectionManager() {
               value={editing.baseUrl} onChange={(e) => setEditing({ ...editing, baseUrl: e.target.value })}
               placeholder="http://192.168.1.10:17420" />
           </label>
-          <label className="block text-xs">共享密钥（后端设了 API_KEY 才需要）
-            <input className="mt-1 w-full rounded border border-border bg-background px-2 py-1 text-sm font-mono"
-              value={editing.key} onChange={(e) => setEditing({ ...editing, key: e.target.value })}
-              placeholder="留空=本机不启用鉴权" />
-          </label>
-          <label className="block text-xs">本机播放前缀
-            <input className="mt-1 w-full rounded border border-border bg-background px-2 py-1 text-sm font-mono"
-              value={editing.localPrefix} onChange={(e) => setEditing({ ...editing, localPrefix: e.target.value })}
-              placeholder="本机留空；远程填 \\\\nas\\anime" />
-            <span className="mt-1 block text-[11px] leading-snug text-muted-foreground">
-              本机后端（库就在本机能直接打开的路径）：<b>留空即可</b>。<br />
-              远程后端（库在 NAS）：填本机能打开、且与后端媒体库根目录指向同一个文件夹的路径，
-              推荐用 UNC（如 <span className="font-mono">\\nas\anime</span>）而不是映射盘符——盘符按会话走，有时不在。
-            </span>
-          </label>
+          {/* 密钥框只在后端确实启用了鉴权时才出现(探测 /auth/status);没启用就隐藏,
+              不给用户增加「这是什么、要不要填」的理解负担。 */}
+          {authRequired === true && (
+            <label className="block text-xs">共享密钥（必填）
+              <input className="mt-1 w-full rounded border border-border bg-background px-2 py-1 text-sm font-mono"
+                value={editing.key} onChange={(e) => setEditing({ ...editing, key: e.target.value })}
+                placeholder="填后端 API_KEY 的值" />
+              <span className="mt-1 block text-[11px] leading-snug text-muted-foreground">
+                该后端启用了鉴权，必须填写与后端 <span className="font-mono">API_KEY</span> 相同的值，否则连不上。
+              </span>
+            </label>
+          )}
+          {/* 「本机播放前缀」只对远程后端有意义——本地后端(地址留空)库就在本机能直接打开,
+              前缀永远留空即可,故对本地直接隐藏,不给用户增加理解负担。 */}
+          {editing.baseUrl.trim() !== "" && (
+            <label className="block text-xs">本机播放前缀
+              <input className="mt-1 w-full rounded border border-border bg-background px-2 py-1 text-sm font-mono"
+                value={editing.localPrefix} onChange={(e) => setEditing({ ...editing, localPrefix: e.target.value })}
+                placeholder="例如 \\\\nas\\anime" />
+              <span className="mt-1 block text-[11px] leading-snug text-muted-foreground">
+                填本机能打开、且与后端媒体库根目录指向同一个文件夹的路径，
+                推荐用 UNC（如 <span className="font-mono">\\nas\anime</span>）而不是映射盘符——盘符按会话走，有时不在。
+              </span>
+            </label>
+          )}
+          {saveError && <div className="text-xs text-red-500">{saveError}</div>}
           <div className="flex gap-2">
             <button className="rounded border border-border px-3 py-1 text-sm" onClick={onSave}>保存</button>
-            <button className="rounded border border-border px-3 py-1 text-sm" onClick={() => setEditing(null)}>取消</button>
+            <button className="rounded border border-border px-3 py-1 text-sm" onClick={() => { setEditing(null); setSaveError(null); }}>取消</button>
           </div>
         </div>
       )}
