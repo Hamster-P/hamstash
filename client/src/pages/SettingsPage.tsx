@@ -15,6 +15,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { useTheme } from "../theme/ThemeContext";
 
 import { API_BASE } from "../api";
+import ConnectionManager from "./library/ConnectionManager";
 const POLL_MINUTES_MIN = 1;
 const POLL_MINUTES_MAX = 1440; // 24小时,防呆用的合理上限
 
@@ -426,6 +427,7 @@ const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(function 
         <div className="min-w-0 flex-1">
       {activeCategory === "basic" && (
         <>
+      <ConnectionManager />
       <div className="mb-6 rounded-md border border-border bg-surface p-4">
         <div className="mb-1 text-sm">下载暂存目录</div>
         <p className="mb-3 font-mono text-[11px] text-muted">
@@ -1399,6 +1401,10 @@ function BackupSection() {
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  // 备份由更高版本导出、被拒绝时的弹窗信息(null 表示不弹)
+  const [versionBlock, setVersionBlock] = useState<
+    { backup: string; current: string } | null
+  >(null);
 
   const handleExport = async () => {
     setExporting(true);
@@ -1454,7 +1460,16 @@ function BackupSection() {
         body: formData,
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      if (!res.ok) {
+        const detail = data?.detail;
+        // 后端对"备份版本高于本程序"返回结构化 detail(409)——弹窗拦下,不要走普通错误行。
+        if (detail && typeof detail === "object" && detail.code === "backup_from_newer_version") {
+          setVersionBlock({ backup: detail.backup_version, current: detail.current_version });
+          return;
+        }
+        const msg = typeof detail === "string" ? detail : detail?.message;
+        throw new Error(msg || `HTTP ${res.status}`);
+      }
       setMessage(data.message ?? "导入成功，请重启应用使其生效");
     } catch (err: any) {
       setMessage(`导入失败: ${err.message ?? "未知错误"}`);
@@ -1468,7 +1483,10 @@ function BackupSection() {
     <div className="rounded-md border border-border bg-surface p-4">
       <div className="mb-1 text-sm">备份与迁移</div>
       <p className="mb-3 font-mono text-[11px] text-muted">
-        导出包含观看记录、RSS订阅、各项设置在内的完整备份；换机时在新环境导入即可，无需重新配置。
+        导出观看记录、RSS订阅等数据备份（不含库目录/下载目录/qB连接等设置）。换机或重装后导入即可恢复数据，设置需在新环境另行配置。
+      </p>
+      <p className="mb-3 font-mono text-[11px] text-muted/80">
+        注意：备份会记录导出时的程序版本。升级后导出的备份<strong className="text-paper">无法恢复到更低版本的旧程序</strong>，请先把目标端升级到不低于备份的版本再导入。
       </p>
       <div className="flex items-center gap-3">
         <button
@@ -1490,6 +1508,69 @@ function BackupSection() {
         </label>
       </div>
       {message && <p className="mt-3 font-mono text-[11px] text-muted">{message}</p>}
+      {versionBlock && (
+        <BackupVersionBlockModal
+          backup={versionBlock.backup}
+          current={versionBlock.current}
+          onClose={() => setVersionBlock(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+function BackupVersionBlockModal({
+  backup,
+  current,
+  onClose,
+}: {
+  backup: string;
+  current: string;
+  onClose: () => void;
+}) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-ink/60 p-6"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-md rounded-md border border-border bg-surface"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center gap-2 border-b border-border px-5 py-3">
+          <AlertTriangle size={15} className="text-vermillion" />
+          <div className="text-sm">无法恢复此备份</div>
+        </div>
+        <div className="px-5 py-4">
+          <p className="font-mono text-[11px] leading-relaxed text-muted">
+            该备份由更高版本{" "}
+            <strong className="text-paper">v{backup}</strong> 导出，
+            不能恢复到当前较低版本{" "}
+            <strong className="text-paper">v{current}</strong>。
+          </p>
+          <p className="mt-2 font-mono text-[11px] leading-relaxed text-muted">
+            高版本可能带有本程序读不了的新数据结构，倒着导入会损坏数据库。请先把本程序升级到不低于{" "}
+            <strong className="text-paper">v{backup}</strong> 后再导入。
+          </p>
+        </div>
+        <div className="flex justify-end border-t border-border px-5 py-3">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-md border border-border px-3 py-1.5 font-mono text-xs text-muted transition-colors hover:border-vermillion hover:text-vermillion"
+          >
+            我知道了
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

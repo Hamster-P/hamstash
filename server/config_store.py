@@ -15,8 +15,11 @@ DEFAULTS = {
     # 默认落在软件安装目录下(见paths.py::get_install_dir),而不是写死的盘符路径——
     # 装在哪个盘就默认用哪个盘,同时安装脚本(hooks.nsh)会在安装时预先建好这两个
     # 文件夹,首次启动不用用户自己手动建目录。
-    "download_root": str(get_default_download_root()),
-    "library_root": str(get_default_library_root()),
+    # Docker 部署用 DOWNLOAD_ROOT / LIBRARY_ROOT 播种默认值(容器内固定挂到 /downloads、/anime),
+    # 让后端首次启动就把占用锁下到挂载目录而不是容器内临时目录;settings.ini 存过之后以持久化
+    # 值为准,env 不再生效。本地一体化部署不设这两个变量,仍走安装目录下的默认文件夹。
+    "download_root": os.getenv("DOWNLOAD_ROOT", str(get_default_download_root())),
+    "library_root": os.getenv("LIBRARY_ROOT", str(get_default_library_root())),
     "rename_poll_interval_seconds": "300",
     # RSS引擎(services/rss_poller.py)自动轮询间隔,默认30分钟——跟qBittorrent自带
     # RSS刷新的默认节奏保持一致,同时也是对dmhy之前被限流历史的保守考量。
@@ -37,7 +40,12 @@ DEFAULTS = {
     "qbit_port": os.getenv("QBIT_PORT", "8080"),
     "qbit_username": os.getenv("QBIT_USERNAME", "admin"),
     "qbit_password": os.getenv("QBIT_PASSWORD", ""),
-    "qbit_setup_completed": "false",  # 引导向导是否已经走完,前端据此决定要不要弹首次引导
+    # 引导向导是否已经走完,前端据此决定要不要弹首次引导。env 里显式给了 qB 连接时
+    # (Docker/compose 会设 QBIT_HOST),视为"已由环境配好",默认即完成,不再弹向导;
+    # 也可用 QBIT_SETUP_COMPLETED 显式覆盖。本地一体版不设这些 env,默认仍走向导。
+    "qbit_setup_completed": os.getenv(
+        "QBIT_SETUP_COMPLETED", "true" if os.getenv("QBIT_HOST") else "false"
+    ),
     "library_sort_mode": "default",  # 影视库列表页排序方式记忆: default/recent_watched/recent_updated
     "tracking_layout": "vertical",  # 追更页排列记忆: vertical=七列 / horizontal=七天大卡片
     # 媒体库默认封面策略(未手动选图的条目适用):

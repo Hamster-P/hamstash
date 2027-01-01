@@ -13,7 +13,7 @@ from sqlalchemy import or_
 import config_store
 from database import SessionLocal
 from models import AnimeMetaCache, LocalMedia
-from services import anime_meta_resolver
+from services import anime_meta_resolver, library_lock
 from services.common import get_setting
 
 # 单轮最多处理这么多条,避免库很大时一次性把TMDB/arm-server打爆
@@ -95,6 +95,10 @@ async def _refresh_stale_resolved(db, bgm_ids: set[int]) -> None:
 
 async def anime_meta_poll_loop() -> None:
     while True:
+        if library_lock.is_readonly():
+            # 只读模式(媒体库被其他实例占用/目录不可达):不写元数据缓存,10 秒后重判。
+            await asyncio.sleep(10)
+            continue
         try:
             db = SessionLocal()
             try:

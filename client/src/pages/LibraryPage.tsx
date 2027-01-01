@@ -8,7 +8,7 @@ import { LIBRARY_UPDATED, LIBRARY_SCAN_STATE, libraryScanState, requestLibrarySc
 import CoverPickerDialog from "./library/CoverPickerDialog";
 import LibraryDetailView from "./library/LibraryDetailView";
 import { loadAnimeMeta } from "./library/meta";
-import { parseLibraryPath, videoPath } from "./library/paths";
+import { parseLibraryPath, videoPath, playbackPrefix } from "./library/paths";
 import { beginPlay, endPlay, openPlayer, postWatch } from "./library/playback";
 import RegroupDialog from "./library/RegroupDialog";
 import { takeLibraryDetailSession } from "./library/session";
@@ -215,7 +215,7 @@ export default function LibraryPage({ onSelectAnime, onManualMatch }: LibraryPag
     const unlistens: Array<() => void> = [];
     let cancelled = false;
     const onEpisodeStarted = (event: { payload: { path: string } }) => {
-      const parsed = parseLibraryPath(event.payload.path, settings.library_root);
+      const parsed = parseLibraryPath(event.payload.path, playbackPrefix(settings.library_root));
       if (!parsed) return;
       applyRef.current(parsed.folderName, parsed.filename);
     };
@@ -283,10 +283,10 @@ export default function LibraryPage({ onSelectAnime, onManualMatch }: LibraryPag
         const remaining = remainingEpisodes(detail, ep);
         await openPlayer(
           settings,
-          remaining.map((item) => videoPath(settings.library_root, item.rel_path)),
+          remaining.map((item) => videoPath(playbackPrefix(settings.library_root), item.rel_path)),
         );
       } else {
-        await openPlayer(settings, [videoPath(settings.library_root, ep.rel_path)]);
+        await openPlayer(settings, [videoPath(playbackPrefix(settings.library_root), ep.rel_path)]);
       }
     } finally {
       endPlay(playLock);

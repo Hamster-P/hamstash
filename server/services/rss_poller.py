@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 import config_store
 import qbittorrent_client
 from database import SessionLocal
+from services import library_lock
 from models import RssMatchedItem, SubscriptionRule
 from sources.base import SearchCriteria, matches_criteria, probe_source_reachable
 from sources.registry import get_source, has_source
@@ -303,6 +304,10 @@ async def rss_poll_loop() -> None:
     在设置页改完点保存不用重启就能生效——照抄services/organize.py::organize_loop的模式。
     """
     while True:
+        if library_lock.is_readonly():
+            # 只读模式(媒体库被其他实例占用/目录不可达):不自动下载,10 秒后重判。
+            await asyncio.sleep(10)
+            continue
         try:
             db = SessionLocal()
             try:

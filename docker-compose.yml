@@ -1,13 +1,59 @@
+# HamStash 后端 NAS 部署:后端 + 自带一个 qBittorrent，两者把同一宿主目录挂成**相同容器路径**
+# (/anime 成品库、/downloads 下载暂存)，保证后端下发给 qB 的保存/整理路径两边都成立。
+# 一个物理媒体库 = 一套这样的 stack。换库 = 另起一套(改 COMPOSE_PROJECT_NAME 和宿主路径)。
+#
+# 用法:复制 .env.example 为 .env 填好路径/密钥/qB 账密,然后 `docker compose up -d`。
 services:
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: ${COMPOSE_PROJECT_NAME:-hamstash}-qbit
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Asia/Shanghai}
+      - WEBUI_PORT=8080
+    volumes:
+      - qbit-config:/config
+      - ${LIBRARY_HOST_PATH:-./anime}:/anime           # 成品库:与 server 同容器路径
+      - ${DOWNLOAD_HOST_PATH:-./downloads}:/downloads   # 下载暂存:与 server 同容器路径
+    ports:
+      - "${QBIT_WEBUI_PORT:-8080}:8080"
+      - "6881:6881"
+      - "6881:6881/udp"
+    restart: unless-stopped
+
   server:
     build: ./server
-    container_name: hamstash-server
+    container_name: ${COMPOSE_PROJECT_NAME:-hamstash}-server
+    depends_on:
+      - qbittorrent
     ports:
-      - "17420:17420"
+      - "${SERVER_PORT:-17420}:17420"
     environment:
-      - QBIT_HOST=host.docker.internal  # 让 Docker 镜像能继续读取到这个配置
-      - SERVER_PORT=17420               # 后端监听端口(默认 17420,避开 qBittorrent 的 8080)
+      - SERVER_PORT=17420
+      # 共享密钥:设置后,除封面等只读端点外的接口都要求客户端带 X-Api-Key;留空=不启用鉴权。
+      - API_KEY=${API_KEY:-}
+      - HAMSTASH_VERSION=${HAMSTASH_VERSION:-docker}
+      # 设置 / 实例身份 / 缓存 落在持久化命名卷 /data，重建镜像不丢。
+      # 数据库**不**固定在 /data：故意让它跟着 library_root 走(落在 /anime 下，/anime 是宿主
+      # 挂载同样持久)——这样「改库目录=搬家」在 Windows 一体版和 Docker 下走的是同一套迁移逻辑。
+      - HAMSTASH_DATA_DIR=/data
+      - SETTINGS_INI_PATH=/data/settings.ini
+      # 首次启动的库/下载默认值(容器内固定路径),让占用锁直接下到挂载目录;
+      # 之后以 /data/settings.ini 里的持久化值为准。
+      - LIBRARY_ROOT=/anime
+      - DOWNLOAD_ROOT=/downloads
+      # qB 走同 compose 服务名直连(同一 bridge 网络),不用 host.docker.internal。
+      - QBIT_HOST=qbittorrent
+      - QBIT_PORT=8080
+      - QBIT_USERNAME=${QBIT_USERNAME:-admin}
+      - QBIT_PASSWORD=${QBIT_PASSWORD:-}
     volumes:
-      - ./server:/app
-      - "D:/AnimeLibrary:/AnimeLibrary"
+      - hamstash-data:/data
+      - ${LIBRARY_HOST_PATH:-./anime}:/anime            # 必须与 qB 的宿主目录、容器路径都一致
+      - ${DOWNLOAD_HOST_PATH:-./downloads}:/downloads
     restart: unless-stopped
+
+volumes:
+  hamstash-data:
+  qbit-config:

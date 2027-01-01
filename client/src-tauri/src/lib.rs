@@ -47,15 +47,85 @@ fn api_port_value() -> u16 {
     })
 }
 
-/// 拼本地后端接口地址,`path` 以 `/` 开头。
-fn api_url(path: &str) -> String {
-    format!("http://127.0.0.1:{}{}", api_port_value(), path)
-}
-
 /// 前端启动时 invoke 一次,拿到后端端口后拼出 API_BASE(见 client/src/api.ts)。
 #[tauri::command]
 fn api_port() -> u16 {
     api_port_value()
+}
+
+/// 当前连接的后端。设计:客户端可连不同后端(本地 Windows 服务 / 远程 NAS Docker),
+/// base_url 与共享密钥由前端在连接/切换时通过 set_backend 热更下发。base_url 为空时
+/// 回退本地默认(http://127.0.0.1:{settings.ini 端口}),保证前端尚未下发前 all-in-one 也能工作。
+#[derive(Clone, Default)]
+struct Backend {
+    base_url: String,
+    key: String,
+    // 本机播放前缀(SMB 盘符/UNC 等):播放器拿到的是本机绝对路径,要用它(而不是后端
+    // 容器视角的 library_root)把路径拆成 rel_path 再上报。留空=回退用后端 library_root
+    // (all-in-one 同机时两者一致)。
+    prefix: String,
+}
+
+impl Backend {
+    fn base(&self) -> String {
+        if self.base_url.is_empty() {
+            format!("http://127.0.0.1:{}", api_port_value())
+        } else {
+            self.base_url.clone()
+        }
+    }
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base(), path)
+    }
+    fn get(&self, path: &str) -> reqwest::RequestBuilder {
+        let r = reqwest::Client::new().get(self.url(path));
+        if self.key.is_empty() { r } else { r.header("x-api-key", self.key.as_str()) }
+    }
+    fn post(&self, path: &str) -> reqwest::RequestBuilder {
+        let r = reqwest::Client::new().post(self.url(path));
+        if self.key.is_empty() { r } else { r.header("x-api-key", self.key.as_str()) }
+    }
+}
+
+static ACTIVE_BACKEND: OnceLock<Mutex<Backend>> = OnceLock::new();
+
+fn active_backend() -> &'static Mutex<Backend> {
+    ACTIVE_BACKEND.get_or_init(|| Mutex::new(Backend::default()))
+}
+
+/// 取当前后端快照。播放会话在启动那一刻快照一次并随会话携带,这样"从 A 起播后切到 B"时,
+/// 这次播放的进度仍上报回 A(见 ExternalTarget / run_mpv_ipc_listener)。
+fn current_backend() -> Backend {
+    active_backend().lock().unwrap().clone()
+}
+
+/// 前端连接/切换后端时下发地址、密钥与本机播放前缀。base_url 形如 http://192.168.1.10:17420,
+/// 留空=回退本地默认;prefix 为本机播放前缀,留空=回退用后端 library_root。
+#[tauri::command]
+fn set_backend(base_url: String, key: String, prefix: String) {
+    let mut b = active_backend().lock().unwrap();
+    b.base_url = base_url.trim_end_matches('/').to_string();
+    b.key = key;
+    b.prefix = prefix;
+}
+
+/// 读 <prefix>/.hamstash_lock.json 里的 library_id,给前端做"本机播放前缀与后端是不是同一个
+/// 库"的一致性校验用(见 connection.ts::verifyPrefix)。刻意走 Rust std::fs 读任意路径
+/// (SMB 盘符 Z:\ 或 UNC \\nas\anime),绕开 fs 插件对任意盘符/UNC 极难配准的 scope 限制。
+/// 读不到文件或解析不出 library_id 一律返回 None,由前端按"不一致"处理。
+#[tauri::command]
+fn read_lock_library_id(prefix: String) -> Option<String> {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = trimmed.trim_end_matches(['\\', '/']);
+    // 前缀是正斜杠风格就用 /,否则用 \(Windows 本机/盘符/UNC 常见),与前端口径一致。
+    let sep = if base.contains('/') && !base.contains('\\') { '/' } else { '\\' };
+    let path = format!("{base}{sep}.hamstash_lock.json");
+    let text = std::fs::read_to_string(&path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get("library_id")?.as_str().map(|s| s.to_string())
 }
 
 use tauri::webview::PageLoadEvent;
@@ -116,7 +186,7 @@ async fn embed_bgm_webview(
     let mut guard = state.0.lock().await;
 
     // 拿不到/请求失败就当作没配代理,不阻断功能,降级成直连行为。
-    let proxy_url = fetch_proxy_url().await;
+    let proxy_url = fetch_proxy_url(&current_backend()).await;
 
     match guard.as_ref().map(|embed| embed.proxy == proxy_url) {
         Some(true) => {
@@ -251,8 +321,8 @@ async fn close_bgm_webview(state: tauri::State<'_, BgmEmbedState>) -> Result<(),
 /// 读后端的effective_proxy_url:设置页手填的地址优先,留空时是后端探测到的系统代理
 /// (见server/services/common.py的_detect_system_proxy)。读proxy_url的话,
 /// 用户明明开着系统代理却没在设置页填过,这里就会拿到空值、白白降级成直连。
-async fn fetch_proxy_url() -> Option<String> {
-    let resp = reqwest::get(api_url("/settings")).await.ok()?;
+async fn fetch_proxy_url(backend: &Backend) -> Option<String> {
+    let resp = backend.get("/settings").send().await.ok()?;
     let data: serde_json::Value = resp.json().await.ok()?;
     let proxy = data.get("effective_proxy_url")?.as_str()?.trim().to_string();
     if proxy.is_empty() {
@@ -263,8 +333,8 @@ async fn fetch_proxy_url() -> Option<String> {
 }
 
 /// 读后端配置的媒体库根目录,给下面 split_library_path 拆路径用。
-async fn fetch_library_root() -> Option<String> {
-    let resp = reqwest::get(api_url("/settings")).await.ok()?;
+async fn fetch_library_root(backend: &Backend) -> Option<String> {
+    let resp = backend.get("/settings").send().await.ok()?;
     let data: serde_json::Value = resp.json().await.ok()?;
     let root = data.get("library_root")?.as_str()?.trim().to_string();
     if root.is_empty() {
@@ -310,17 +380,23 @@ fn split_library_path(full_path: &str, library_root: &str) -> Option<(String, St
 /// 切集这一刻立即调用:后台自己把这次观看直接写进库(不经过前端),同时把消息广播给
 /// 前端——前端如果活着(监听器还在)就借这条消息乐观刷新画面,前端死没死都不影响
 /// 这次写库有没有成功(见 lib.rs 顶部关于 Session 0 / 记录职责的说明)。
-async fn report_episode_started(app: &AppHandle, event_name: &str, full_path: &str) {
-    if let Some(root) = fetch_library_root().await {
+async fn report_episode_started(app: &AppHandle, backend: &Backend, event_name: &str, full_path: &str) {
+    // 拆 rel_path 用「本机播放前缀」(播放器拿到的是本机路径);前缀留空时回退用后端 library_root
+    // (all-in-one 同机两者一致)。远程后端下后端 library_root 是容器路径,拿它拆本机路径会拆不出来。
+    let root = if !backend.prefix.is_empty() {
+        Some(backend.prefix.clone())
+    } else {
+        fetch_library_root(backend).await
+    };
+    if let Some(root) = root {
         if let Some((folder_name, filename, rel_path)) = split_library_path(full_path, &root) {
-            let client = reqwest::Client::new();
             let body = serde_json::json!({
                 "folder_name": folder_name,
                 "filename": filename,
                 "rel_path": rel_path,
             });
-            if let Err(e) = client
-                .post(api_url("/library/watch"))
+            if let Err(e) = backend
+                .post("/library/watch")
                 .json(&body)
                 .send()
                 .await
@@ -359,6 +435,9 @@ const EXTERNAL_MISS_LIMIT: u32 = 8;
 struct ExternalTarget {
     launch_dir: std::path::PathBuf,
     last_filename: String,
+    // 这次播放所属的后端快照:切集上报用它,而不是"当前选中的后端"——
+    // 从 A 起播后即便客户端切到 B,这次播放的进度仍回 A。
+    backend: Backend,
 }
 
 static EXTERNAL_TARGET: OnceLock<Mutex<Option<ExternalTarget>>> = OnceLock::new();
@@ -393,6 +472,7 @@ fn open_external_player(app: AppHandle, video_path: String, player_path: String)
                 *external_target().lock().unwrap() = Some(ExternalTarget {
                     launch_dir,
                     last_filename: filename,
+                    backend: current_backend(),
                 });
 
                 // 监视循环全局只跑一个;已经在跑的话,它下一轮自然读到上面新设的目标。
@@ -480,10 +560,10 @@ async fn run_potplayer_title_watcher(app: AppHandle) {
     loop {
         tokio::time::sleep(EXTERNAL_POLL).await;
 
-        let (launch_dir, last_filename) = {
+        let (launch_dir, last_filename, backend) = {
             let guard = external_target().lock().unwrap();
             match guard.as_ref() {
-                Some(t) => (t.launch_dir.clone(), t.last_filename.clone()),
+                Some(t) => (t.launch_dir.clone(), t.last_filename.clone(), t.backend.clone()),
                 None => break,
             }
         };
@@ -525,7 +605,7 @@ async fn run_potplayer_title_watcher(app: AppHandle) {
 
             // 负载形状跟mpv那条事件保持一致,前端可以共用同一套处理逻辑;写库这一步
             // 已经在 report_episode_started 内部直接做了,不依赖前端是否还在监听。
-            report_episode_started(&app, "external-episode-started", &path.to_string_lossy()).await;
+            report_episode_started(&app, &backend, "external-episode-started", &path.to_string_lossy()).await;
             break;
         }
     }
@@ -568,14 +648,16 @@ fn open_builtin_player(app: AppHandle, video_paths: Vec<String>) -> Result<Strin
 
     let app_for_ipc = app.clone();
     let pipe_for_ipc = pipe_name.clone();
+    // 这次播放所属的后端快照随会话携带:之后客户端即便切到别的后端,这次的进度仍回原后端。
+    let backend = current_backend();
     tauri::async_runtime::spawn(async move {
-        run_mpv_ipc_listener(app_for_ipc, pipe_for_ipc, video_paths).await;
+        run_mpv_ipc_listener(app_for_ipc, backend, pipe_for_ipc, video_paths).await;
     });
 
     Ok(pipe_name)
 }
 
-async fn run_mpv_ipc_listener(app: AppHandle, pipe_name: String, video_paths: Vec<String>) {
+async fn run_mpv_ipc_listener(app: AppHandle, backend: Backend, pipe_name: String, video_paths: Vec<String>) {
     // mpv创建具名管道需要一点时间,重试连接(最多约10秒)。
     let mut client = None;
     for _ in 0..50 {
@@ -649,7 +731,7 @@ async fn run_mpv_ipc_listener(app: AppHandle, pipe_name: String, video_paths: Ve
                 .unwrap_or_default();
 
             if !path.is_empty() {
-                report_episode_started(&app, "mpv-episode-started", &path).await;
+                report_episode_started(&app, &backend, "mpv-episode-started", &path).await;
             }
         }
     }
@@ -770,6 +852,8 @@ pub fn run() {
             resize_bgm_webview,
             close_bgm_webview,
             api_port,
+            set_backend,
+            read_lock_library_id,
             greet
         ])
         .run(tauri::generate_context!())

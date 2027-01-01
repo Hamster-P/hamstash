@@ -73,7 +73,13 @@ def _resolve_db_path() -> str:
                     print(f"[DB] {desired} 存在但不像合法的anime-hub数据库,继续使用 {current_actual}")
                     desired = current_actual
             elif current_actual.exists():
-                # 迁移场景:把当前数据库搬到新的期望位置
+                # 迁移场景:把当前数据库搬到新的期望位置。但目标库目录若正被**另一个活着的
+                # 实例**占用(锁文件),就不能搬进去——那会把本实例的 DB 塞进别人的库。
+                # 防御性兜底;正常路径上 PUT /settings 改 library_root 时已先做过占用预检。
+                from services import library_lock
+                if library_lock.is_occupied_by_other(desired.parent):
+                    print(f"[DB] 目标库目录被其他实例占用,跳过数据库迁移,维持当前: {current_actual}")
+                    return str(current_actual)
                 desired.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(current_actual), str(desired))
             # 都不存在:可能是全新安装,也可能只是desired这一刻还没连上——两种

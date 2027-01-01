@@ -5,14 +5,64 @@ PyInstaller冻结成exe运行时(比如注册成Windows服务的部署方式)用
 源码/开发环境下沿用代码目录本身,方便调试直接看文件,行为不变。
 """
 import os
+import platform
 import sys
 from pathlib import Path
 
 IS_FROZEN = getattr(sys, "frozen", False)
 
 
+def is_linux_runtime() -> bool:
+    """当前进程是否跑在 Linux / 容器里(Docker 后端)。与 resolve_library_root 同一判据,
+    给迁移防呆、路径风格校验共用,避免各处各写一份。"""
+    return os.path.exists("/.dockerenv") or platform.system() == "Linux"
+
+
+def classify_path_os(raw_path: str) -> str:
+    """粗分一个路径属于哪种操作系统风格,用于「禁止跨系统迁移」防呆:
+    - windows:盘符(如 D:\\...)或 UNC(\\\\host\\share)
+    - linux:以 / 开头的绝对路径
+    - unknown:空串/相对路径等拿不准的,交给调用方按"放行"处理
+    """
+    s = (raw_path or "").strip()
+    if not s:
+        return "unknown"
+    if s.startswith("\\\\") or s.startswith("//"):  # UNC,先于单斜杠判断
+        return "windows"
+    if len(s) >= 2 and s[1] == ":":  # 盘符
+        return "windows"
+    if s.startswith("/"):
+        return "linux"
+    return "unknown"
+
+
+def resolve_library_root(raw_path: str) -> Path:
+    """把配置里存的 library_root 解析成**当前运行环境下的真实路径**。
+
+    Windows(含 all-in-one Windows 服务)原样用;跑在 Docker / Linux 里时,配置值若是
+    带盘符的 Windows 路径(如 D:\\AnimeLibrary)则去掉盘符映射到容器内挂载路径
+    (/AnimeLibrary),盘符不限于 D。配置值本身若已是 Linux 路径(如 /anime)则原样返回。
+
+    这是读库/建库/锁/健康探测共用的唯一解析口径,避免各处各写一份 Docker 重写逻辑而分叉。
+    """
+    normalized = raw_path.replace("\\", "/")
+    in_container = os.path.exists("/.dockerenv") or platform.system() == "Linux"
+    # 形如 "X:/..." 的带盘符绝对路径:第 2 个字符是冒号。
+    if in_container and len(normalized) >= 2 and normalized[1] == ":":
+        return Path(normalized[2:] or "/")
+    return Path(raw_path)
+
+
 def get_data_dir() -> Path:
-    """数据库/配置文件的存放根目录。"""
+    """数据库/配置文件的存放根目录。
+
+    Docker 部署可用环境变量 HAMSTASH_DATA_DIR 指向一个持久化命名卷(如 /data),让实例身份
+    (instance_id)、图片缓存等随卷持久化——否则重建镜像后 instance_id 变化,服务会把自己
+    上一轮写的占用锁误判成"别人的",短暂降级只读。
+    """
+    override = os.getenv("HAMSTASH_DATA_DIR")
+    if override:
+        return Path(override)
     if IS_FROZEN:
         return Path(os.getenv("ProgramData", r"C:\ProgramData")) / "hamstash"
     return Path(__file__).resolve().parent

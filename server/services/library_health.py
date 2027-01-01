@@ -11,7 +11,9 @@ import asyncio
 from pathlib import Path
 
 import config_store
+import paths
 from db_migrate import upgrade_db
+from services import library_lock
 from services.library_inventory import revision
 
 _accessible = True
@@ -26,7 +28,8 @@ async def library_root_health_loop() -> None:
     global _accessible, _path
 
     while True:
-        candidate_root = config_store.read_ini().get("library_root") or ""
+        raw_root = config_store.read_ini().get("library_root") or ""
+        candidate_root = str(paths.resolve_library_root(raw_root)) if raw_root else ""
         newly_accessible = bool(candidate_root) and Path(candidate_root).is_dir()
 
         if newly_accessible and not _accessible:
@@ -40,5 +43,13 @@ async def library_root_health_loop() -> None:
 
         _accessible = newly_accessible
         _path = candidate_root
+
+        # 续约占用锁心跳:正常模式(我是 owner)下刷新时间戳;被别人抢走则转只读;
+        # 之前是 pending/只读、现在目录可达且空闲则顺势升级为正常。
+        if candidate_root:
+            try:
+                library_lock.heartbeat(candidate_root)
+            except Exception as e:
+                print(f"[LIBRARY_HEALTH] 占用锁心跳出错(忽略): {e}")
 
         await asyncio.sleep(10)

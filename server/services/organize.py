@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 import config_store
 import qbittorrent_client
 import rename_engine
-from services import library_inventory
+from services import library_inventory, library_lock
 from database import SessionLocal
 from models import AnimeFamilyCache, AnimeFolder, LocalMedia, RenamedFile
 from services.bgm_series_cache import (
@@ -68,6 +68,10 @@ async def organize_loop() -> None:
     在设置页改完点保存不用重启容器就能生效。
     """
     while True:
+        if library_lock.is_readonly():
+            # 只读模式(媒体库被其他实例占用/目录不可达):不整理归档,10 秒后重判。
+            await asyncio.sleep(10)
+            continue
         try:
             db = SessionLocal()
             try:

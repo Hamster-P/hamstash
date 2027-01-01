@@ -17,7 +17,7 @@ import EntryPickerDialog, { type EntryPickerRequest } from "./EntryPickerDialog"
 import ImagePickerDialog from "./ImagePickerDialog";
 import { loadAnimeMeta } from "./meta";
 import { beginPlay, endPlay, openPlayer, postWatch } from "./playback";
-import { videoPath } from "./paths";
+import { videoPath, playbackPrefix } from "./paths";
 import RegroupDialog from "./RegroupDialog";
 import { useLibrarySettings } from "./settings";
 import { HERO_BANNER_HEIGHT, type ImageKind, type LibraryAnime, type RegroupTarget, type StandaloneItem } from "./types";
@@ -163,7 +163,7 @@ export default function MovieLibraryPage() {
     if (!beginPlay(playLock)) return;
     try {
       postWatch(item.library_folder, item.filename, item.rel_path);
-      await openPlayer(settings, [videoPath(settings.library_root, item.rel_path)]);
+      await openPlayer(settings, [videoPath(playbackPrefix(settings.library_root), item.rel_path)]);
       setStandalones((prev) => prev.map((row) => (row.rel_path === item.rel_path ? { ...row, is_watched: true } : row)));
     } finally {
       endPlay(playLock);

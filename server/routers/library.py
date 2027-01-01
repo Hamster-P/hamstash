@@ -19,7 +19,9 @@ from pydantic import BaseModel
 import models
 import rename_engine
 import config_store
+import paths
 from database import SessionLocal, get_db
+from services import library_lock
 from services.common import get_setting, upsert_setting
 from services import bgm_series_cache, anime_meta_resolver, library_inventory
 from services.folder_size import refresh_folder_size, refresh_library_sizes
@@ -143,6 +145,9 @@ def _bump_watched_episode_count(db: Session, req: "WatchedRequest", delta: int) 
 @router.post("/library/watch")
 def mark_as_watched(req: WatchedRequest, db: Session = Depends(get_db)):
     """标记为已播放，如果已存在则更新最后观看时间"""
+    if library_lock.is_readonly():
+        # 只读模式(媒体库被其他服务实例占用):不写入观看记录，避免往别人的库 DB 里写。
+        raise HTTPException(status_code=423, detail="后端处于只读模式（媒体库被其他服务占用），未记录观看进度")
     record = db.query(models.PlaybackRecord).filter(
         models.PlaybackRecord.folder_name == req.folder_name,
         models.PlaybackRecord.filename == req.filename
@@ -190,14 +195,7 @@ def get_library_root(db: Session) -> Path:
     3. 如果运行在 Windows 宿主机，则保留原物理路径。
     """
     raw_path = get_setting(db, "library_root", r"D:\AnimeLibrary")
-    normalized_path = raw_path.replace("\\", "/")
-    is_docker = os.path.exists("/.dockerenv")
-    is_linux = platform.system() == "Linux"
-
-    if (is_docker or is_linux) and "D:" in normalized_path:
-        container_path = normalized_path.replace("D:", "", 1)
-        return Path(container_path)
-    return Path(raw_path)
+    return paths.resolve_library_root(raw_path)
 
 
 # 子目录名带这些词(带词边界、容忍复数 s)= 明确的花絮/特典目录,里面的文件哪怕

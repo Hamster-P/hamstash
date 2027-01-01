@@ -1,20 +1,22 @@
 """对应前端 SettingsPage(设置):下载/媒体库路径、轮询间隔、qBittorrent连接检测、代理连通性诊断。"""
 import asyncio
+import os
 import time
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 import config_store
 import models
+import paths
 import qbittorrent_client
 import tmdb_client
 from database import get_db
 from routers.library import scan_and_update_library
 from schemas import ProxyTestRequest, SettingsUpdate
-from services import bgm_series_cache, changelog, library_health, library_repair, subtitle_diagnostics
+from services import bgm_series_cache, changelog, library_health, library_lock, library_repair, subtitle_diagnostics
 from services.common import get_setting, upsert_setting
 from services.port_diagnostics import diagnose_unreachable_port
 from services.proxy import get_proxy_url, get_system_proxy, make_client, set_proxy_url_cache
@@ -104,9 +106,48 @@ def get_settings(db: Session = Depends(get_db)):
     }
 
 
+@router.get("/identity")
+def identity():
+    """客户端连上后握手用:返回本后端监视的库身份与占用模式。客户端据此
+    (1) 判断是否只读(被别的服务占用)并提示;(2) 用 library_id 做本机播放前缀一致性校验。"""
+    st = library_lock.current_state()
+    return {
+        "library_id": st.library_id,
+        "monitored_path": st.library_root,
+        "mode": st.mode,
+        "reason": st.reason,
+        "occupant": st.occupant,
+        "version": os.getenv("HAMSTASH_VERSION", "unknown"),
+    }
+
+
 @router.put("/settings")
 def update_settings(payload: SettingsUpdate, db: Session = Depends(get_db)):
     old_library_root = get_setting(db, "library_root", config_store.DEFAULTS["library_root"])
+
+    # 防呆:禁止跨操作系统迁移(linux 路径 ↔ windows 路径)。后端跑在哪个 OS,库/下载目录就
+    # 必须是哪个 OS 的路径——否则搬家会把 DB/库搬到当前运行环境根本够不到的位置(例如 Docker
+    # 里填 D:\ 会被盘符剥离成 /X,Windows 里填 /anime 又成了怪路径)。按当前进程所在 OS 判定。
+    runtime_os = "linux" if paths.is_linux_runtime() else "windows"
+    for label, value in (("媒体库根目录", payload.library_root), ("下载暂存目录", payload.download_root)):
+        fam = paths.classify_path_os(value)
+        if fam != "unknown" and fam != runtime_os:
+            raise HTTPException(status_code=400, detail={
+                "code": "cross_os_path",
+                "message": f"当前后端运行在 {runtime_os}，{label}必须填 {runtime_os} 路径，不能用 {fam} 路径",
+            })
+
+    # 改库目录(=搬家)前先做占用预检:目标目录若正被另一个活着的实例占用,直接拒绝,
+    # 不接受这次设置、更不触发会把本实例 DB 搬进别人库的迁移。
+    if payload.library_root != old_library_root:
+        target = paths.resolve_library_root(payload.library_root)
+        if library_lock.is_occupied_by_other(target):
+            occ = (library_lock.read_lock(target) or {}).get("owner") or {}
+            raise HTTPException(status_code=409, detail={
+                "code": "library_occupied",
+                "message": "目标媒体库目录已被另一个服务实例占用，无法设置为本服务的库目录",
+                "occupant": occ,
+            })
     old_cover_strategy = get_setting(
         db, "library_cover_strategy", config_store.DEFAULTS["library_cover_strategy"]
     )

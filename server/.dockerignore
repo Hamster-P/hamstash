@@ -1,0 +1,10 @@
+# 别把开发态产物打进镜像(Windows venv 在 Linux 镜像里无用且体积大;dev 数据库被
+# DATABASE_PATH 覆盖后也用不到)。
+venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+anime_hub.db
+data/
+build/
+*.spec

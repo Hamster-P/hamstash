@@ -2,6 +2,7 @@ import { useState } from "react";
 import { CheckCircle2, XCircle, Loader2 } from "lucide-react";
 
 import { API_BASE } from "../api";
+import { getActiveId, listConnections, setActiveId } from "../connection";
 
 type Branch = "has_webui" | "installed_no_webui" | "not_installed" | null;
 
@@ -21,6 +22,19 @@ const inputClass =
 
 export default function QbittorrentSetupPage({ onComplete }: QbittorrentSetupPageProps) {
   const [branch, setBranch] = useState<Branch>(null);
+
+  // 这一步会挡住整个界面。若是"切到某个后端后"才弹出的(那个后端的 qB 还没配),
+  // 必须留个出口能切回别的后端,否则就卡死在这页了(见下方"切换后端")。
+  const connections = listConnections();
+  const activeId = getActiveId();
+  const otherConnections = connections.filter((c) => c.id !== activeId);
+  const activeName = connections.find((c) => c.id === activeId)?.name ?? "当前后端";
+
+  const switchBackend = (id: string) => {
+    if (!confirm("切换到该服务端？将重新加载界面。")) return;
+    setActiveId(id);
+    location.reload();
+  };
 
   const [host, setHost] = useState("127.0.0.1");
   const [port, setPort] = useState("8080");
@@ -276,6 +290,25 @@ export default function QbittorrentSetupPage({ onComplete }: QbittorrentSetupPag
           >
             返回重新选择
           </button>
+        )}
+
+        {otherConnections.length > 0 && (
+          <div className="mt-6 border-t border-border pt-4">
+            <div className="mb-2 font-mono text-[11px] text-muted">
+              当前连接的是「{activeName}」，它的 qBittorrent 还没配置。也可以切回其他后端：
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {otherConnections.map((c) => (
+                <button
+                  key={c.id}
+                  onClick={() => switchBackend(c.id)}
+                  className="rounded-md border border-border px-3 py-1.5 font-mono text-[11px] text-muted transition-colors hover:border-vermillion hover:text-vermillion"
+                >
+                  切到「{c.name}」
+                </button>
+              ))}
+            </div>
+          </div>
         )}
       </div>
     </div>

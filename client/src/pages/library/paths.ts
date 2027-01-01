@@ -1,3 +1,12 @@
+import { activeLocalPrefix } from "../../connection";
+
+// 播放用的根路径:优先用当前连接档的「本机播放前缀」(远程后端时,库在 NAS,本机要用
+// 映射的 SMB 盘符/UNC 去播),没配前缀(同机 all-in-one)则回退后端返回的 library_root。
+export function playbackPrefix(fallbackLibraryRoot: string): string {
+  const p = activeLocalPrefix();
+  return p ? p : fallbackLibraryRoot;
+}
+
 // 连播在后台进行，用户可能已经离开详情，甚至切到别的番。
 // 不靠「当前选中哪一部」，从播放器上报的完整路径反推文件夹和文件名。
 export function parseLibraryPath(
